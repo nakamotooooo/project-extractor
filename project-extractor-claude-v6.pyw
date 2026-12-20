@@ -2,6 +2,9 @@
 """
 Project Extractor  —  drag & drop a project folder, get prompt-ready code.
 
+  * Custom sleek rounded-pill scrollbars (ModernScrollbar) with hover expansion,
+    glow halo, smooth drag tracking, file-header marker ticks on the extracted
+    output track, and a floating live file/percent HUD pill while dragging
   * Full-window blurred drag-and-drop overlay: drag a folder ANYWHERE over the
     app to blur the background and reveal a big centered frosted-glass drop zone
     with an animated dotted rounded border
@@ -43,7 +46,7 @@ from typing import NamedTuple
 
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import ttk, filedialog, messagebox
+from tkinter import filedialog, messagebox
 
 try:
     from tkinterdnd2 import TkinterDnD, DND_FILES
@@ -489,16 +492,284 @@ def build_output(root: Path, files, opts, cache):
 # ─────────────────────────────────────────────────────────────────────────────
 #  Custom Dark Widgets
 # ─────────────────────────────────────────────────────────────────────────────
+class ModernScrollbar(tk.Canvas):
+    """
+    Sleek rounded-pill Canvas scrollbar with:
+      * Smooth razor-sharp circular pill endcaps (never blocky rectangles)
+      * Subtle thin resting state -> wider glowing accent state on hover/drag
+      * Auto-hiding thumb when content fits inside the viewport
+      * Optional file-header marker ticks inside the track (vertical hero mode)
+      * Optional drag callback for showing a live floating scroll HUD pill
+    """
+
+    def __init__(
+        self,
+        master,
+        orient="vertical",
+        command=None,
+        bg=None,
+        thickness=14,
+        pill_idle=5,
+        pill_active=8,
+        show_border=True,
+        glow=False,
+        on_drag_state=None,
+    ):
+        self.bg_col = bg or C["editor"]
+        self.orient = orient
+        self.command = command
+        self.pill_idle = pill_idle
+        self.pill_active = pill_active
+        self.show_border = show_border
+        self.glow = glow
+        self.on_drag_state = on_drag_state
+
+        kw = {"width": thickness} if orient == "vertical" else {"height": thickness}
+        super().__init__(
+            master, bg=self.bg_col, highlightthickness=0, bd=0,
+            cursor="arrow", **kw,
+        )
+        self.lo = 0.0
+        self.hi = 1.0
+        self.markers = []  # list of float ratios in [0, 1]
+        self._hover_track = False
+        self._hover_thumb = False
+        self._dragging = False
+        self._drag_offset = 0.0
+        self._thumb_span = (0, 0)  # (start_px, end_px)
+        self._pad = 4
+        self._min_thumb = 32
+
+        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Motion>", self._on_motion)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.bind(seq, self._on_wheel)
+
+    # ── public scrollbar API (compatible with Tk Text/Canvas yscrollcommand) ──
+    def set(self, lo, hi):
+        try:
+            self.lo = max(0.0, min(1.0, float(lo)))
+            self.hi = max(self.lo, min(1.0, float(hi)))
+        except (TypeError, ValueError):
+            return
+        self._draw()
+
+    def set_markers(self, ratios):
+        self.markers = list(ratios) if ratios else []
+        self._draw()
+
+    # ── geometry helpers ─────────────────────────────────────────────────────
+    def _metrics(self):
+        w = max(1, self.winfo_width())
+        h = max(1, self.winfo_height())
+        length = h if self.orient == "vertical" else w
+        track_len = max(1, length - 2 * self._pad)
+        span = max(0.0, min(1.0, self.hi - self.lo))
+        if span >= 0.999:
+            return w, h, track_len, span, 0, 0, 0
+        thumb_len = max(self._min_thumb, int(round(track_len * span)))
+        thumb_len = min(thumb_len, track_len)
+        travel = max(0, track_len - thumb_len)
+        frac = (self.lo / (1.0 - span)) if (1.0 - span) > 1e-6 else 0.0
+        frac = max(0.0, min(1.0, frac))
+        t_start = self._pad + int(round(frac * travel))
+        t_end = t_start + thumb_len
+        return w, h, track_len, span, t_start, t_end, travel
+
+    def _draw_pill(self, x1, y1, x2, y2, fill):
+        if self.orient == "vertical":
+            thick = max(2, int(round(x2 - x1)))
+            r = thick / 2.0
+            if (y2 - y1) <= thick:
+                self.create_oval(x1, y1, x2, y1 + thick, fill=fill, outline="")
+            else:
+                self.create_oval(x1, y1, x2, y1 + thick, fill=fill, outline="")
+                self.create_oval(x1, y2 - thick, x2, y2, fill=fill, outline="")
+                self.create_rectangle(x1, y1 + r, x2, y2 - r, fill=fill, outline="")
+        else:
+            thick = max(2, int(round(y2 - y1)))
+            r = thick / 2.0
+            if (x2 - x1) <= thick:
+                self.create_oval(x1, y1, x1 + thick, y2, fill=fill, outline="")
+            else:
+                self.create_oval(x1, y1, x1 + thick, y2, fill=fill, outline="")
+                self.create_oval(x2 - thick, y1, x2, y2, fill=fill, outline="")
+                self.create_rectangle(x1 + r, y1, x2 - r, y2, fill=fill, outline="")
+
+    def _draw(self):
+        self.delete("all")
+        w, h, track_len, span, t_start, t_end, _travel = self._metrics()
+        self._thumb_span = (t_start, t_end)
+        if w < 4 or h < 4:
+            return
+
+        # Subtle inner hairline border separating code surface from scrollbar track
+        if self.show_border:
+            edge_col = blend(self.bg_col, C["border2"], 0.45 if (self._hover_track or self._dragging) else 0.25)
+            if self.orient == "vertical":
+                self.create_line(0, 0, 0, h, fill=edge_col, width=1)
+            else:
+                self.create_line(0, 0, w, 0, fill=edge_col, width=1)
+
+        # File-header section marker ticks inside vertical track (behind thumb)
+        if self.orient == "vertical" and self.markers and track_len > 24:
+            tick_col = (
+                C["cyan"]
+                if (self._hover_track or self._dragging)
+                else blend(self.bg_col, C["cyan"], 0.40)
+            )
+            for r in self.markers:
+                if 0.0 <= r <= 1.0:
+                    my = self._pad + int(round(r * track_len))
+                    self.create_rectangle(3, my, w - 3, my + 2, fill=tick_col, outline="")
+
+        # Hide thumb cleanly when everything fits in the viewport
+        if span >= 0.999:
+            return
+
+        active = self._dragging or self._hover_thumb
+        near = self._hover_track
+        thick = self.pill_active if (active or near) else self.pill_idle
+
+        if self._dragging:
+            fill = C["accent_hi"]
+            halo = blend(self.bg_col, C["accent_hi"], 0.34)
+        elif self._hover_thumb:
+            fill = C["accent"]
+            halo = blend(self.bg_col, C["accent"], 0.26)
+        elif near:
+            fill = "#415075"
+            halo = blend(self.bg_col, "#415075", 0.22)
+        else:
+            fill = "#2e3955"
+            halo = None
+
+        if self.orient == "vertical":
+            cx = (w + (1 if self.show_border else 0)) // 2
+            x1 = cx - thick // 2
+            x2 = x1 + thick
+            if self.glow and halo and (active or near):
+                self._draw_pill(x1 - 2, max(1, t_start - 2), x2 + 2, min(h - 1, t_end + 2), halo)
+            self._draw_pill(x1, t_start, x2, t_end, fill)
+        else:
+            cy = (h + (1 if self.show_border else 0)) // 2
+            y1 = cy - thick // 2
+            y2 = y1 + thick
+            if self.glow and halo and (active or near):
+                self._draw_pill(max(1, t_start - 2), y1 - 2, min(w - 1, t_end + 2), y2 + 2, halo)
+            self._draw_pill(t_start, y1, t_end, y2, fill)
+
+    # ── mouse interactions ───────────────────────────────────────────────────
+    def _pos(self, e):
+        return e.y if self.orient == "vertical" else e.x
+
+    def _hit_thumb(self, pos):
+        s, e = self._thumb_span
+        return (s - 3) <= pos <= (e + 3) and e > s
+
+    def _notify_drag(self, active):
+        if self.on_drag_state:
+            s, e = self._thumb_span
+            self.on_drag_state(active, (s + e) / 2.0, self.lo, self.hi)
+
+    def _on_enter(self, e):
+        self._hover_track = True
+        self._hover_thumb = self._hit_thumb(self._pos(e))
+        self.configure(cursor="hand2" if self._hover_thumb else "arrow")
+        self._draw()
+
+    def _on_motion(self, e):
+        if self._dragging:
+            return
+        hit = self._hit_thumb(self._pos(e))
+        if hit != self._hover_thumb:
+            self._hover_thumb = hit
+            self.configure(cursor="hand2" if hit else "arrow")
+            self._draw()
+
+    def _on_leave(self, _e):
+        if self._dragging:
+            return
+        self._hover_track = False
+        self._hover_thumb = False
+        self.configure(cursor="arrow")
+        self._draw()
+
+    def _move_to_pixel(self, new_start):
+        _w, _h, _tl, span, _ts, _te, travel = self._metrics()
+        if span >= 0.999 or not self.command:
+            return
+        new_start = max(self._pad, min(self._pad + travel, new_start))
+        frac = (new_start - self._pad) / max(1, travel)
+        new_lo = max(0.0, min(1.0 - span, frac * (1.0 - span)))
+        self.command("moveto", f"{new_lo:.6f}")
+
+    def _on_press(self, e):
+        w, h, _tl, span, t_start, t_end, _travel = self._metrics()
+        if span >= 0.999 or not self.command:
+            return
+        pos = self._pos(e)
+        thumb_len = t_end - t_start
+        if self._hit_thumb(pos):
+            self._dragging = True
+            self._drag_offset = pos - t_start
+        else:
+            # Click anywhere on track jumps straight to that spot and grabs thumb
+            self._dragging = True
+            self._drag_offset = thumb_len / 2.0
+            self._move_to_pixel(pos - self._drag_offset)
+        self.configure(cursor="hand2")
+        self._draw()
+        self._notify_drag(True)
+
+    def _on_drag(self, e):
+        if not self._dragging or not self.command:
+            return
+        self._move_to_pixel(self._pos(e) - self._drag_offset)
+        self._notify_drag(True)
+
+    def _on_release(self, e):
+        if not self._dragging:
+            return
+        self._dragging = False
+        w, h = self.winfo_width(), self.winfo_height()
+        inside = (0 <= e.x <= w) and (0 <= e.y <= h)
+        self._hover_track = inside
+        self._hover_thumb = inside and self._hit_thumb(self._pos(e))
+        self.configure(cursor="hand2" if self._hover_thumb else "arrow")
+        self._draw()
+        self._notify_drag(False)
+
+    def _on_wheel(self, e):
+        if not self.command:
+            return
+        if getattr(e, "num", 0) == 4:
+            d = -2
+        elif getattr(e, "num", 0) == 5:
+            d = 2
+        else:
+            step = max(1, min(3, round(abs(e.delta) / 60)))
+            d = -step if e.delta > 0 else step
+        self.command("scroll", d, "units")
+        return "break"
+
+
 class ScrollFrame(tk.Frame):
-    """Vertically scrollable frame with slim dark scrollbar."""
+    """Vertically scrollable frame with sleek rounded-pill scrollbar."""
 
     def __init__(self, master, bg):
         super().__init__(master, bg=bg)
         self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
         self.canvas._sf = self
-        self.sb = ttk.Scrollbar(
+        self.sb = ModernScrollbar(
             self, orient="vertical", command=self.canvas.yview,
-            style="Dark.Vertical.TScrollbar",
+            bg=bg, thickness=10, pill_idle=4, pill_active=6,
+            show_border=False, glow=False,
         )
         self.canvas.configure(yscrollcommand=self.sb.set)
         self.sb.pack(side="right", fill="y", padx=(2, 0))
@@ -901,6 +1172,7 @@ class App:
         self.visible = []
         self.ext_counts = {}
         self.muted_files = set()
+        self.out_markers = []  # [(ratio, short_filename), ...]
         self.extensions = {e: True for e in DEFAULT_EXTENSIONS}
         self.custom_exts = set()
         self.group_open = {gid: True for gid, *_ in EXTENSION_GROUPS}
@@ -919,7 +1191,6 @@ class App:
         self.ext_chips = {}
 
         self._setup_fonts()
-        self._setup_style()
         self._build_ui()
         self._build_ext_groups()
         self._refresh_ext_view()
@@ -1025,34 +1296,6 @@ class App:
         self.f_b_obj = tkfont.Font(family=ui, size=8, weight="bold")
         self.f_s_obj = tkfont.Font(family=ui, size=8)
 
-    def _setup_style(self):
-        s = ttk.Style(self.root)
-        s.theme_use("clam")
-        s.layout("Dark.Vertical.TScrollbar", [(
-            "Vertical.Scrollbar.trough",
-            {"children": [("Vertical.Scrollbar.thumb", {"expand": "1", "sticky": "nswe"})],
-             "sticky": "ns"},
-        )])
-        s.layout("Dark.Horizontal.TScrollbar", [(
-            "Horizontal.Scrollbar.trough",
-            {"children": [("Horizontal.Scrollbar.thumb", {"expand": "1", "sticky": "ewns"})],
-             "sticky": "ew"},
-        )])
-        for name in ("Dark.Vertical.TScrollbar", "Dark.Horizontal.TScrollbar"):
-            s.configure(
-                name,
-                background=C["border2"],
-                troughcolor=C["editor"],
-                bordercolor=C["editor"],
-                lightcolor=C["border2"],
-                darkcolor=C["border2"],
-                relief="flat",
-                gripcount=0,
-                width=8,
-                arrowsize=0,
-            )
-            s.map(name, background=[("active", C["accent"]), ("pressed", C["accent_hi"])])
-
     def _on_wheel(self, e):
         if self._drag_active:
             return
@@ -1066,6 +1309,8 @@ class App:
         try:
             w = self.root.winfo_containing(e.x_root, e.y_root)
         except (KeyError, tk.TclError):
+            return
+        if isinstance(w, ModernScrollbar):
             return
         if isinstance(w, tk.Text):
             lo, hi = w.yview()
@@ -1322,11 +1567,9 @@ class App:
         )
         self.toast_lbl.pack(side="left")
 
-        # Full-window blurred drag overlay (created lazily placed only during drag)
         self.drag_overlay = tk.Canvas(
             self.outer, bg=C["bg_deep"], highlightthickness=0, bd=0, cursor="hand2",
         )
-        # Failsafe: click dismisses overlay if an OS drag ever cancels abnormally
         self.drag_overlay.bind("<Button-1>", lambda e: self._hide_drag_overlay())
 
         self._build_resize_grips()
@@ -2174,7 +2417,7 @@ class App:
         self.schedule_generate()
 
     # ── Main Workspace (Prompts + Drop Zone + Output Preview) ────────────────
-    def _text_block(self, parent, wrap="word", font=None, height=4):
+    def _text_block(self, parent, wrap="word", font=None, height=4, hero_scroll=False, on_drag_state=None):
         fr = tk.Frame(
             parent, bg=C["editor"], highlightthickness=1,
             highlightbackground=C["border"], highlightcolor=C["accent"], bd=0,
@@ -2188,15 +2431,45 @@ class App:
             highlightthickness=0, spacing1=1, spacing3=1,
         )
         t.grid(row=0, column=0, sticky="nsew")
-        vs = ttk.Scrollbar(fr, orient="vertical", command=t.yview, style="Dark.Vertical.TScrollbar")
+
+        vs = ModernScrollbar(
+            fr, orient="vertical", command=t.yview, bg=C["editor"],
+            thickness=14 if hero_scroll else 11,
+            pill_idle=5 if hero_scroll else 4,
+            pill_active=8 if hero_scroll else 6,
+            show_border=hero_scroll,
+            glow=hero_scroll,
+            on_drag_state=on_drag_state,
+        )
         vs.grid(row=0, column=1, sticky="ns")
         t.configure(yscrollcommand=vs.set)
+
+        hs = None
         if wrap == "none":
-            hs = ttk.Scrollbar(fr, orient="horizontal", command=t.xview, style="Dark.Horizontal.TScrollbar")
+            hs = ModernScrollbar(
+                fr, orient="horizontal", command=t.xview, bg=C["editor"],
+                thickness=13 if hero_scroll else 11,
+                pill_idle=5 if hero_scroll else 4,
+                pill_active=8 if hero_scroll else 6,
+                show_border=hero_scroll,
+                glow=hero_scroll,
+            )
             hs.grid(row=1, column=0, sticky="ew")
-            tk.Frame(fr, bg=C["editor"], width=8, height=8).grid(row=1, column=1, sticky="nsew")
             t.configure(xscrollcommand=hs.set)
-        return fr, t
+
+            # Matching dark corner junction with subtle dot
+            corner = tk.Canvas(
+                fr, width=14 if hero_scroll else 11, height=13 if hero_scroll else 11,
+                bg=C["editor"], highlightthickness=0, bd=0,
+            )
+            corner.grid(row=1, column=1, sticky="nsew")
+            if hero_scroll:
+                edge = blend(C["editor"], C["border2"], 0.25)
+                corner.create_line(0, 0, 14, 0, fill=edge, width=1)
+                corner.create_line(0, 0, 0, 13, fill=edge, width=1)
+            corner.create_oval(5, 5, 8, 8, fill="#252e42", outline="")
+
+        return fr, t, vs, hs
 
     def _placeholder(self, t, text):
         t._ph, t._ph_on = text, False
@@ -2238,7 +2511,7 @@ class App:
         clr.bind("<Enter>", lambda e: clr.configure(fg=C["text"]))
         clr.bind("<Leave>", lambda e: clr.configure(fg=C["dim"]))
 
-        fr, t = self._text_block(pane, wrap="word", font=self.f_m, height=4)
+        fr, t, _vs, _hs = self._text_block(pane, wrap="word", font=self.f_m, height=4)
         fr.pack(fill="both", expand=True, padx=18, pady=(0, 4))
         self._placeholder(t, placeholder)
         clr.bind("<Button-1>", lambda e: self._clear_prompt(t))
@@ -2291,8 +2564,25 @@ class App:
         )
         self.out_cnt.pack(side="right")
 
-        fr, self.t_out = self._text_block(center, wrap="none", height=12)
-        fr.pack(fill="both", expand=True, padx=18, pady=(0, 4))
+        self.out_frame, self.t_out, self.t_out_vs, self.t_out_hs = self._text_block(
+            center, wrap="none", height=12, hero_scroll=True,
+            on_drag_state=self._on_out_scroll_drag,
+        )
+        self.out_frame.pack(fill="both", expand=True, padx=18, pady=(0, 4))
+
+        # Floating scroll HUD pill (shown beside the scrollbar only while dragging)
+        self.scroll_hud = tk.Frame(
+            self.out_frame, bg=C["surface2"], highlightthickness=1,
+            highlightbackground=C["accent_bd"], bd=0,
+        )
+        self.scroll_hud_dot = tk.Frame(self.scroll_hud, bg=C["cyan"], width=3)
+        self.scroll_hud_dot.pack(side="left", fill="y")
+        self.scroll_hud_lbl = tk.Label(
+            self.scroll_hud, text="", bg=C["surface2"], fg=C["text"],
+            font=self.f_code_s, padx=9, pady=4,
+        )
+        self.scroll_hud_lbl.pack(side="left")
+
         self._configure_output_tags()
         self.t_out.bind("<KeyRelease>", lambda e: self.root.after(15, self.update_counts))
 
@@ -2304,6 +2594,41 @@ class App:
         self.paned.add(top, minsize=95, height=self._init_prompt_h, stretch="never")
         self.paned.add(center, minsize=270, stretch="always")
         self.paned.add(bottom, minsize=95, height=self._init_prompt_h, stretch="never")
+
+    def _on_out_scroll_drag(self, active, y_px, lo, hi):
+        if not active:
+            self.scroll_hud.place_forget()
+            return
+        span = max(0.0, hi - lo)
+        pct = int(round((lo / max(1e-9, 1.0 - span)) * 100)) if span < 0.999 else 0
+        pct = max(0, min(100, pct))
+        fname = ""
+        for r, name in self.out_markers:
+            if r <= lo + 0.025:
+                fname = name
+            else:
+                break
+        txt = f"{fname}  ·  {pct}%" if fname else f"{pct}%"
+        self.scroll_hud_lbl.configure(text=txt)
+        max_y = max(18, self.out_frame.winfo_height() - 34)
+        clamped_y = max(18, min(max_y, int(y_px)))
+        self.scroll_hud.place(relx=1.0, x=-22, y=clamped_y, anchor="e")
+        self.scroll_hud.lift()
+
+    def _collect_output_markers(self, text: str):
+        if not text:
+            return []
+        lines = text.split("\n")
+        total = max(1, len(lines))
+        markers = []
+        for i, line in enumerate(lines):
+            if line.startswith("### ") and line.endswith(" :"):
+                rel = line[4:-2].split("  (")[0].strip()
+                markers.append((i / total, os.path.basename(rel) or rel))
+        if len(markers) > 120:
+            step = len(markers) / 120
+            markers = [markers[int(i * step)] for i in range(120)]
+        return markers
 
     def _configure_output_tags(self):
         t = self.t_out
@@ -2405,7 +2730,6 @@ class App:
             self._overlay_anim_job = None
 
     def _build_blurred_overlay_image(self, ow, oh, cx1, cy1, cx2, cy2, card_r):
-        """Capture the app window, blur it, add ambient glow & frosted glass card."""
         if not HAS_PIL:
             return None
         try:
@@ -2417,17 +2741,14 @@ class App:
                 grab = ImageGrab.grab(bbox=(ox, oy, ox + ow, oy + oh))
             grab = grab.convert("RGB")
 
-            # Downscale 2x before Gaussian blur for ultra-smooth, fast (~20ms) bokeh
             sw, sh = max(1, ow // 2), max(1, oh // 2)
             small = grab.resize((sw, sh), Image.BILINEAR)
             blurred_small = small.filter(ImageFilter.GaussianBlur(radius=9))
 
-            # Dark obsidian translucent backdrop across entire app
             dark_veil = Image.new("RGB", (sw, sh), (6, 9, 17))
             bg_small = Image.blend(blurred_small, dark_veil, 0.64)
             bg_img = bg_small.resize((ow, oh), Image.BILINEAR).convert("RGBA")
 
-            # Soft ambient violet & cyan glow behind the centered drop card
             glow_s = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
             gd = ImageDraw.Draw(glow_s)
             mx, my = sw // 2, sh // 2
@@ -2439,14 +2760,12 @@ class App:
             glow = glow_s.resize((ow, oh), Image.BILINEAR)
             bg_img = Image.alpha_composite(bg_img, glow)
 
-            # Frosted-glass card interior (lighter blurred glass than surroundings)
             cw, ch = cx2 - cx1, cy2 - cy1
             blurred_full = blurred_small.resize((ow, oh), Image.BILINEAR)
             card_crop = blurred_full.crop((cx1, cy1, cx2, cy2))
             card_tint = Image.new("RGB", (cw, ch), (17, 24, 42))
             frosted = Image.blend(card_crop, card_tint, 0.56).convert("RGBA")
 
-            # Supersampled anti-aliased rounded mask
             mask = Image.new("L", (cw * 2, ch * 2), 0)
             md = ImageDraw.Draw(mask)
             if hasattr(md, "rounded_rectangle"):
@@ -2475,6 +2794,7 @@ class App:
             return
         self._drag_active = True
         self._drop_hover = False
+        self.scroll_hud.place_forget()
         self._draw_drop()
 
         c = self.drag_overlay
@@ -2490,27 +2810,23 @@ class App:
         cx2, cy2 = cx1 + cw, cy1 + ch
         card_r = 26
 
-        # Capture the crisp underlying window BEFORE placing the overlay
         self._overlay_photo = self._build_blurred_overlay_image(ow, oh, cx1, cy1, cx2, cy2, card_r)
 
         c.delete("all")
         if self._overlay_photo is not None:
             c.create_image(0, 0, image=self._overlay_photo, anchor="nw")
         else:
-            # Sleek dark dot-matrix glass fallback (when Pillow is unavailable)
             c.configure(bg="#060810")
             step = max(28, int(max(ow, oh) / 48))
             for gx in range(step // 2, ow, step):
                 for gy in range(step // 2, oh, step):
                     c.create_oval(gx - 1, gy - 1, gx + 1, gy + 1, fill="#151d30", outline="")
-            # Soft layered halo rings around card
             for pad, col in ((26, "#0d1324"), (14, "#131c33")):
                 halo = rounded_rect_pts(cx1 - pad, cy1 - pad, cx2 + pad, cy2 + pad, card_r + pad)
                 c.create_polygon(halo, fill=col, outline="")
             card_pts = rounded_rect_pts(cx1, cy1, cx2, cy2, card_r)
             c.create_polygon(card_pts, fill="#111728", outline="")
 
-        # Outer whisper border + animated circular-dot rounded border
         halo_pts = rounded_rect_pts(cx1 - 9, cy1 - 9, cx2 + 9, cy2 + 9, card_r + 9)
         c.create_line(*halo_pts, fill="#243456", width=1.2)
 
@@ -2518,18 +2834,11 @@ class App:
         c.create_line(*border_pts, fill="#1d3652", width=1.5)
         self._overlay_dot_offset = 0
         self._overlay_dot_id = c.create_line(
-            *border_pts,
-            fill=C["cyan"],
-            width=3.2,
-            dash=(2, 12),
-            capstyle="round",
-            joinstyle="round",
+            *border_pts, fill=C["cyan"], width=3.2,
+            dash=(2, 12), capstyle="round", joinstyle="round",
         )
 
-        # Center content inside frosted drop card
         mx, my = (cx1 + cx2) // 2, (cy1 + cy2) // 2
-
-        # Glowing icon well
         iw, ih = 86, 86
         ix1, iy1 = mx - iw // 2, my - 104
         ix2, iy2 = mx + iw // 2, iy1 + ih
@@ -2537,7 +2846,6 @@ class App:
         c.create_polygon(well_pts, fill="#0e2438", outline="")
         c.create_line(*well_pts, fill=C["cyan_bd"], width=1.8)
 
-        # Crisp vector folder + downward drop arrow inside well
         fcx, fcy = mx, iy1 + ih // 2 + 5
         fpts = [
             fcx - 21, fcy - 14,
@@ -2548,12 +2856,10 @@ class App:
             fcx - 21, fcy + 16,
         ]
         c.create_polygon(fpts, fill="#142d46", outline=C["cyan"], width=2.1, joinstyle="round")
-        # Downward arrow dropping into the folder
-        c.create_line(fcx, fcy - 22, ffcx := fcx, fcy + 5, fill="#e0f2fe", width=2.6, capstyle="round")
-        c.create_line(ffcx - 8, fcy - 3, ffcx, fcy + 6, ffcx + 8, fcy - 3,
+        c.create_line(fcx, fcy - 22, fcx, fcy + 5, fill="#e0f2fe", width=2.6, capstyle="round")
+        c.create_line(fcx - 8, fcy - 3, fcx, fcy + 6, fcx + 8, fcy - 3,
                       fill="#e0f2fe", width=2.6, capstyle="round", joinstyle="round")
 
-        # Headline & subtitle
         c.create_text(mx, my + 16, text="Drop your project folder", font=self.f_ov_title, fill="#f3f6ff")
         sub = (
             "Release anywhere on this window to load & extract"
@@ -2562,7 +2868,6 @@ class App:
         )
         c.create_text(mx, my + 48, text=sub, font=self.f_ov_sub, fill="#a9b8d4")
 
-        # Bottom pill row inside card
         if self.project_path:
             pill_txt = f"Current:  {self.project_path.name}  ·  {self.detected}"
             pw = min(cw - 70, self.f_b_obj.measure(pill_txt) + 28)
@@ -2583,7 +2888,6 @@ class App:
                 c.create_text(px + pw // 2, my + 93.5, text=text, font=self.f_s, fill="#9cb0cf")
                 px += pw + gap
 
-        # Subtle cancel hint underneath the card
         c.create_text(mx, cy2 + 28, text="Press Esc to cancel", font=self.f_s, fill="#7c8aa6")
 
         c.place(x=0, y=0, relwidth=1.0, relheight=1.0)
@@ -2626,8 +2930,6 @@ class App:
 
     def _on_drop_leave(self, e):
         self._cancel_overlay_hide()
-        # Short debounce prevents flicker when tkdnd transitions from an inner
-        # widget to the newly lifted full-window drag overlay.
         self._overlay_hide_job = self.root.after(120, self._hide_drag_overlay)
         return getattr(e, "action", "copy") or "copy"
 
@@ -2743,11 +3045,14 @@ class App:
         self.project_path = None
         self.scan_files, self.candidates, self.visible = [], [], []
         self.ext_counts = {}
+        self.out_markers = []
         self.muted_files.clear()
         self.gen += 1
         self.scan_gen += 1
         self.cache = {}
         self.t_out.delete("1.0", "end")
+        self.t_out_vs.set_markers([])
+        self.scroll_hud.place_forget()
         self.drop.configure(height=DROP_H_EMPTY)
         self._draw_drop()
         self._update_titlebar_project()
@@ -2873,6 +3178,8 @@ class App:
         self.t_out.delete("1.0", "end")
         self.t_out.insert("1.0", text)
         self._highlight_output(text)
+        self.out_markers = self._collect_output_markers(text)
+        self.t_out_vs.set_markers([r for r, _ in self.out_markers])
         self.t_out.yview_moveto(0)
         if st["files"]:
             msg = f"{st['files']} files  ·  {fmt_size(st['bytes'])}  ·  {st['lines']:,} lines"
