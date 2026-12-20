@@ -31,7 +31,7 @@ class ProjectCodeExtractor:
             #'.yml', '.yaml',                        # YAML configuration
             #'.md', '.mdx',                          # Documentation
             '.hbs', '.html',                        # Template files
-            #'.css', '.scss', '.sass', '.less',      # Style files
+            '.css', '.scss', '.sass', '.less',      # Style files
             #'.module.css', '.module.scss',          # CSS modules
             '.sql',                                 # SQL files
             '.graphql', '.gql',                     # GraphQL files

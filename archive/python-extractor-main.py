@@ -24,16 +24,17 @@ class ProjectCodeExtractor:
         # File extensions to include
         self.include_extensions = {
             '.py', '.pyw',                          # Python files
+            '.html', '.js',                         # HTML files
             '.pyi',                                 # Python stub files
-            '.txt',                                 # Requirements and text files
+            #'.txt',                                 # Requirements and text files
             '.toml',                                # pyproject.toml, poetry configs
             '.cfg', '.ini',                         # Configuration files
             '.yaml', '.yml',                        # YAML configuration
-            '.json',                                # JSON config files
+            #'.json',                                # JSON config files
             '.env', '.env.local', '.env.example',   # Environment files
             '.sql',                                 # SQL files
             '.sh',                                  # Shell scripts
-            '.md',                                  # Documentation
+            #'.md',                                  # Documentation
         }
         
         # Specific filenames to include (without extensions)
