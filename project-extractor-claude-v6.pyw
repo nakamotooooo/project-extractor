@@ -2,6 +2,9 @@
 """
 Project Extractor  —  drag & drop a project folder, get prompt-ready code.
 
+  * Instant sleek startup splash screen with app logo, name, live loading phase
+    text, and a smooth narrow infinite linear glowing loading bar that fades out
+    automatically once the entire app is settled and ready
   * Custom sleek rounded-pill scrollbars (ModernScrollbar) with hover expansion,
     glow halo, smooth drag tracking, file-header marker ticks on the extracted
     output track, and a floating live file/percent HUD pill while dragging
@@ -10,9 +13,9 @@ Project Extractor  —  drag & drop a project folder, get prompt-ready code.
     with an animated dotted rounded border
   * Custom frameless dark title bar (drag, double-click maximize, resize grips,
     minimize/maximize/close vector buttons, Windows taskbar & rounded-corner support)
-  * Flicker-free startup: window stays hidden until geometry, sashes, extension
-    badges, token counts, and (if passed on CLI) initial scan/output are settled
-  * Sleek obsidian dark theme with syntax-highlighted output preview
+  * Flicker-free reveal: main window settles invisibly behind the splash until
+    geometry, sashes, extension badges, token counts, and (if passed on CLI)
+    initial scan/output are completely ready
   * Smart Extension Manager in the left sidebar:
       - Search filter, quick presets (All / None / Code / Used / Reset)
       - "In project only" toggle showing only extensions found in the loaded project
@@ -36,6 +39,7 @@ Run:
 import os
 import sys
 import math
+import time
 import json
 import queue
 import fnmatch
@@ -107,6 +111,7 @@ PROMPT_RATIO = 0.16
 
 def blend(c1: str, c2: str, t: float) -> str:
     """Linearly blend hex color c1 toward c2 by ratio t in [0, 1]."""
+    t = max(0.0, min(1.0, t))
     r1, g1, b1 = int(c1[1:3], 16), int(c1[3:5], 16), int(c1[5:7], 16)
     r2, g2, b2 = int(c2[1:3], 16), int(c2[3:5], 16), int(c2[5:7], 16)
     return "#{:02x}{:02x}{:02x}".format(
@@ -490,6 +495,279 @@ def build_output(root: Path, files, opts, cache):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+#  Splash Loading Window
+# ─────────────────────────────────────────────────────────────────────────────
+class SplashScreen:
+    """
+    Instant centered obsidian splash card displaying the app logo, name,
+    loading phase text, and a sleek narrow infinite glowing linear progress bar.
+    Does NOT set transient(root), so it stays crisp while root is withdrawn.
+    """
+
+    WIDTH = 420
+    HEIGHT = 216
+    BAR_W = 286
+    BAR_H = 3
+    BG = "#0b0f18"
+    TRACK = "#182033"
+
+    def __init__(self, root, ui_font, work_area):
+        self.root = root
+        self.t0 = time.monotonic()
+        self._alive = True
+        self._anim_job = None
+        self._fade_job = None
+        self._status = "Initializing workspace…"
+
+        wx, wy, ww, wh = work_area
+        x = wx + (ww - self.WIDTH) // 2
+        y = wy + (wh - self.HEIGHT) // 2
+
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.configure(bg=C["border2"])
+        self.win.geometry(f"{self.WIDTH}x{self.HEIGHT}+{x}+{y}")
+        try:
+            self.win.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+
+        # Optional crisp rounded corners on Windows 11
+        if sys.platform == "win32":
+            try:
+                self.win.update_idletasks()
+                hwnd = ctypes.windll.user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
+                pref = ctypes.c_int(2)  # DWMWCP_ROUND
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref),
+                )
+            except Exception:
+                pass
+
+        self.canvas = tk.Canvas(
+            self.win,
+            width=self.WIDTH - 2,
+            height=self.HEIGHT - 2,
+            bg=self.BG,
+            highlightthickness=0,
+            bd=0,
+        )
+        self.canvas.pack(padx=1, pady=1)
+
+        self._f_title = (ui_font, 17, "bold")
+        self._f_sub = (ui_font, 8)
+        self._f_tag = (ui_font, 7, "bold")
+
+        self._draw_static()
+        self._draw_bar(0.0)
+        self.win.lift()
+        try:
+            self.win.update_idletasks()
+        except tk.TclError:
+            pass
+
+    def _round_rect(self, x1, y1, x2, y2, r, **kw):
+        pts = rounded_rect_pts(x1, y1, x2, y2, r, segs=10)
+        return self.canvas.create_polygon(pts, **kw)
+
+    def _draw_static(self):
+        c = self.canvas
+        w = self.WIDTH - 2
+        cx = w // 2
+
+        # Top dual-tone gradient accent hairline matching main app title bar
+        steps = 40
+        seg = w / steps
+        for i in range(steps):
+            t = i / max(1, steps - 1)
+            if t < 0.45:
+                col = blend(C["accent"], C["cyan"], t / 0.45)
+            else:
+                col = blend(C["cyan"], self.BG, (t - 0.45) / 0.55)
+            c.create_rectangle(i * seg, 0, (i + 1) * seg + 1, 2, fill=col, outline=col)
+
+        # Subtle ambient halo behind the logo
+        self._round_rect(cx - 34, 24, cx + 34, 92, 18, fill="#12162a", outline="")
+        self._round_rect(cx - 29, 29, cx + 29, 87, 15, fill="#191938", outline="")
+
+        # Crisp vector app logo (twin of custom title bar logo)
+        self._round_rect(cx - 26, 32, cx + 26, 84, 13, fill=C["accent"], outline=C["accent_hi"], width=1.4)
+        c.create_line(cx - 8, 49, cx - 15, 58, cx - 8, 67,
+                      fill="#ffffff", width=3.0, capstyle="round", joinstyle="round")
+        c.create_line(cx + 8, 49, cx + 15, 58, cx + 8, 67,
+                      fill="#e0f2fe", width=3.0, capstyle="round", joinstyle="round")
+        c.create_line(cx + 3, 47, cx - 3, 69,
+                      fill="#e0f2fe", width=2.4, capstyle="round")
+
+        # Program name
+        c.create_text(cx, 111, text="Project Extractor", font=self._f_title, fill="#eef2fc")
+
+        # Tiny status label (updated live)
+        self._status_id = c.create_text(
+            cx, 136, text=self._status, font=self._f_sub, fill=C["muted"],
+        )
+
+        # Narrow rounded linear track
+        self._bx1 = (w - self.BAR_W) // 2
+        self._bx2 = self._bx1 + self.BAR_W
+        self._by = 160
+        r = self.BAR_H / 2.0
+        c.create_oval(self._bx1, self._by, self._bx1 + self.BAR_H, self._by + self.BAR_H,
+                      fill=self.TRACK, outline="")
+        c.create_oval(self._bx2 - self.BAR_H, self._by, self._bx2, self._by + self.BAR_H,
+                      fill=self.TRACK, outline="")
+        c.create_rectangle(self._bx1 + r, self._by, self._bx2 - r, self._by + self.BAR_H,
+                           fill=self.TRACK, outline="")
+
+        # Subtle bottom caption
+        c.create_text(cx, 188, text="CODE  TO  PROMPT  WORKSPACE", font=self._f_tag, fill="#404b66")
+
+    def _draw_bar(self, elapsed: float):
+        c = self.canvas
+        c.delete("bar_anim")
+        p = (elapsed * 0.92) % 1.0
+        seg_len = 0.22 + 0.22 * math.sin(math.pi * p)
+        center = -0.14 + 1.28 * p
+        f0 = max(0.0, center - seg_len / 2.0)
+        f1 = min(1.0, center + seg_len / 2.0)
+        if f1 - f0 <= 0.005:
+            return
+
+        x0 = self._bx1 + f0 * self.BAR_W
+        x1 = self._bx1 + f1 * self.BAR_W
+        y0 = self._by
+        y1 = y0 + self.BAR_H
+        segs = 18
+        span_x = x1 - x0
+        step_x = span_x / segs
+
+        for i in range(segs):
+            u = i / max(1, segs - 1)
+            sx0 = x0 + i * step_x
+            sx1 = x0 + (i + 1) * step_x + 0.8
+            if u < 0.42:
+                col = blend(self.TRACK, C["accent"], u / 0.42)
+                glow = blend(self.BG, C["accent"], 0.22 * (u / 0.42))
+            elif u < 0.82:
+                k = (u - 0.42) / 0.40
+                col = blend(C["accent"], C["cyan"], k)
+                glow = blend(self.BG, col, 0.24)
+            else:
+                k = (u - 0.82) / 0.18
+                col = blend(C["cyan"], "#e6f8ff", k)
+                glow = blend(self.BG, C["cyan"], 0.28 * (1.0 - 0.45 * k))
+            # Delicate 1px ambient glow above & below the narrow bar
+            c.create_rectangle(sx0, y0 - 1, sx1, y0, fill=glow, outline="", tags="bar_anim")
+            c.create_rectangle(sx0, y1, sx1, y1 + 1, fill=glow, outline="", tags="bar_anim")
+            # Core crisp 3px linear bar
+            c.create_rectangle(sx0, y0, sx1, y1, fill=col, outline="", tags="bar_anim")
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self.t0
+
+    def alive(self) -> bool:
+        if not self._alive:
+            return False
+        try:
+            return bool(self.win.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def set_status(self, text: str):
+        if not self.alive():
+            return
+        self._status = text
+        try:
+            self.canvas.itemconfigure(self._status_id, text=text)
+        except tk.TclError:
+            pass
+
+    def pump(self, text: str = None):
+        """Advance bar animation and repaint splash synchronously during startup."""
+        if not self.alive():
+            return
+        if text is not None:
+            self.set_status(text)
+        try:
+            self._draw_bar(self.elapsed())
+            self.win.update_idletasks()
+        except tk.TclError:
+            self._alive = False
+
+    def start_loop(self):
+        """Run smooth ~60fps animation via Tk event loop while waiting on scans."""
+        if not self.alive() or self._anim_job:
+            return
+
+        def tick():
+            self._anim_job = None
+            if not self.alive():
+                return
+            try:
+                self._draw_bar(self.elapsed())
+            except tk.TclError:
+                return
+            self._anim_job = self.root.after(16, tick)
+
+        tick()
+
+    def stop_loop(self):
+        if self._anim_job:
+            try:
+                self.root.after_cancel(self._anim_job)
+            except tk.TclError:
+                pass
+            self._anim_job = None
+
+    def fade_out_and_close(self, on_done=None):
+        """Fade splash smoothly to transparent and destroy it."""
+        if not self.alive():
+            if on_done:
+                on_done()
+            return
+        self.set_status("Ready")
+        alpha = [1.0]
+
+        def step():
+            self._fade_job = None
+            if not self.alive():
+                if on_done:
+                    on_done()
+                return
+            alpha[0] -= 0.14
+            if alpha[0] <= 0.0:
+                self.destroy()
+                if on_done:
+                    on_done()
+                return
+            try:
+                self.win.attributes("-alpha", alpha[0])
+                self._draw_bar(self.elapsed())
+            except tk.TclError:
+                self.destroy()
+                if on_done:
+                    on_done()
+                return
+            self._fade_job = self.root.after(18, step)
+
+        step()
+
+    def destroy(self):
+        self.stop_loop()
+        if self._fade_job:
+            try:
+                self.root.after_cancel(self._fade_job)
+            except tk.TclError:
+                pass
+            self._fade_job = None
+        self._alive = False
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 #  Custom Dark Widgets
 # ─────────────────────────────────────────────────────────────────────────────
 class ModernScrollbar(tk.Canvas):
@@ -531,12 +809,12 @@ class ModernScrollbar(tk.Canvas):
         )
         self.lo = 0.0
         self.hi = 1.0
-        self.markers = []  # list of float ratios in [0, 1]
+        self.markers = []
         self._hover_track = False
         self._hover_thumb = False
         self._dragging = False
         self._drag_offset = 0.0
-        self._thumb_span = (0, 0)  # (start_px, end_px)
+        self._thumb_span = (0, 0)
         self._pad = 4
         self._min_thumb = 32
 
@@ -550,7 +828,6 @@ class ModernScrollbar(tk.Canvas):
         for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             self.bind(seq, self._on_wheel)
 
-    # ── public scrollbar API (compatible with Tk Text/Canvas yscrollcommand) ──
     def set(self, lo, hi):
         try:
             self.lo = max(0.0, min(1.0, float(lo)))
@@ -563,7 +840,6 @@ class ModernScrollbar(tk.Canvas):
         self.markers = list(ratios) if ratios else []
         self._draw()
 
-    # ── geometry helpers ─────────────────────────────────────────────────────
     def _metrics(self):
         w = max(1, self.winfo_width())
         h = max(1, self.winfo_height())
@@ -608,7 +884,6 @@ class ModernScrollbar(tk.Canvas):
         if w < 4 or h < 4:
             return
 
-        # Subtle inner hairline border separating code surface from scrollbar track
         if self.show_border:
             edge_col = blend(self.bg_col, C["border2"], 0.45 if (self._hover_track or self._dragging) else 0.25)
             if self.orient == "vertical":
@@ -616,7 +891,6 @@ class ModernScrollbar(tk.Canvas):
             else:
                 self.create_line(0, 0, w, 0, fill=edge_col, width=1)
 
-        # File-header section marker ticks inside vertical track (behind thumb)
         if self.orient == "vertical" and self.markers and track_len > 24:
             tick_col = (
                 C["cyan"]
@@ -628,7 +902,6 @@ class ModernScrollbar(tk.Canvas):
                     my = self._pad + int(round(r * track_len))
                     self.create_rectangle(3, my, w - 3, my + 2, fill=tick_col, outline="")
 
-        # Hide thumb cleanly when everything fits in the viewport
         if span >= 0.999:
             return
 
@@ -664,7 +937,6 @@ class ModernScrollbar(tk.Canvas):
                 self._draw_pill(max(1, t_start - 2), y1 - 2, min(w - 1, t_end + 2), y2 + 2, halo)
             self._draw_pill(t_start, y1, t_end, y2, fill)
 
-    # ── mouse interactions ───────────────────────────────────────────────────
     def _pos(self, e):
         return e.y if self.orient == "vertical" else e.x
 
@@ -710,7 +982,7 @@ class ModernScrollbar(tk.Canvas):
         self.command("moveto", f"{new_lo:.6f}")
 
     def _on_press(self, e):
-        w, h, _tl, span, t_start, t_end, _travel = self._metrics()
+        _w, _h, _tl, span, t_start, t_end, _travel = self._metrics()
         if span >= 0.999 or not self.command:
             return
         pos = self._pos(e)
@@ -719,7 +991,6 @@ class ModernScrollbar(tk.Canvas):
             self._dragging = True
             self._drag_offset = pos - t_start
         else:
-            # Click anywhere on track jumps straight to that spot and grabs thumb
             self._dragging = True
             self._drag_offset = thumb_len / 2.0
             self._move_to_pixel(pos - self._drag_offset)
@@ -1138,14 +1409,21 @@ class App:
         self.root.withdraw()
         self.root.overrideredirect(True)
 
+        # Compute work area & fonts immediately so splash renders within ~25ms
+        self._work_area = get_work_area(self.root)
+        self._setup_fonts()
+        self.splash = SplashScreen(self.root, self.f_ui, self._work_area)
+        self.splash.pump("Initializing workspace…")
+
         # Window geometry & startup reveal state
         self._hwnd = None
         self._is_max = False
         self._minimizing = False
         self._revealed = False
+        self._revealing = False
         self._waiting_reveal = False
         self._reveal_timer = None
-        wx, wy, ww, wh = get_work_area(self.root)
+        wx, wy, ww, wh = self._work_area
         nw, nh = min(1320, ww - 80), min(840, wh - 80)
         nx, ny = wx + (ww - nw) // 2, wy + (wh - nh) // 2
         self._normal_geom = (nw, nh, nx, ny)
@@ -1172,7 +1450,7 @@ class App:
         self.visible = []
         self.ext_counts = {}
         self.muted_files = set()
-        self.out_markers = []  # [(ratio, short_filename), ...]
+        self.out_markers = []
         self.extensions = {e: True for e in DEFAULT_EXTENSIONS}
         self.custom_exts = set()
         self.group_open = {gid: True for gid, *_ in EXTENSION_GROUPS}
@@ -1190,9 +1468,11 @@ class App:
         self.cat_views = {}
         self.ext_chips = {}
 
-        self._setup_fonts()
+        # Build workspace while pumping the splash bar smoothly
+        self.splash.pump("Building interface…")
         self._build_ui()
         self._build_ext_groups()
+        self.splash.pump("Applying layout…")
         self._refresh_ext_view()
         self.update_counts()
 
@@ -1211,7 +1491,7 @@ class App:
         if self._drag_active:
             self._hide_drag_overlay()
 
-    # ── alpha / atomic reveal startup ────────────────────────────────────────
+    # ── Splash & Atomic Reveal Startup ───────────────────────────────────────
     def _set_alpha(self, alpha: float):
         try:
             self.root.attributes("-alpha", alpha)
@@ -1228,9 +1508,8 @@ class App:
         self.root.update()
 
     def _reveal_window(self):
-        if self._revealed:
+        if self._revealed or self._revealing:
             return
-        self._revealed = True
         self._waiting_reveal = False
         if self._reveal_timer:
             try:
@@ -1238,38 +1517,70 @@ class App:
             except tk.TclError:
                 pass
             self._reveal_timer = None
+
+        # Ensure splash never flashes for less than ~0.42s
+        min_show = 0.42
+        rem = min_show - self.splash.elapsed()
+        if rem > 0.02 and self.splash.alive():
+            self.splash.start_loop()
+            self._reveal_timer = self.root.after(int(rem * 1000), self._reveal_window)
+            return
+
+        self._revealing = True
+        self._revealed = True
         self._settle_layout()
+
+        # Reveal fully loaded main window cleanly underneath the topmost splash,
+        # then smoothly fade the splash card away.
         self._set_alpha(1.0)
         self.root.lift()
-        try:
-            self.root.focus_force()
-        except tk.TclError:
-            pass
+        if self.splash.alive():
+            self.splash.win.lift()
+
+            def finish():
+                try:
+                    self.root.lift()
+                    self.root.focus_force()
+                except tk.TclError:
+                    pass
+
+            self.splash.fade_out_and_close(on_done=finish)
+        else:
+            try:
+                self.root.focus_force()
+            except tk.TclError:
+                pass
 
     def _prepare_and_show(self, startup_path=None):
         if startup_path:
+            self.splash.pump("Detecting project…")
             self.project_path = Path(startup_path).resolve()
             self.detected = detect_project_type(self.project_path)
             self._update_titlebar_project()
             self.drop.configure(height=DROP_H_LOADED)
 
+        self.splash.pump("Preparing window…")
         nw, nh, nx, ny = self._normal_geom
         self.root.geometry(f"{nw}x{nh}+{nx}+{ny}")
         self.root.update_idletasks()
         self._apply_win32_style()
         self._set_maximized(True)
 
+        # Keep main window invisible behind splash while real dimensions settle
         self._set_alpha(0.0)
         self.root.deiconify()
         self._settle_layout()
         self._register_dnd()
+        self.splash.win.lift()
 
         self.root.after(30, self._poll)
+        self.splash.start_loop()
 
         if startup_path:
+            self.splash.set_status("Scanning project…")
             self._waiting_reveal = True
             self.start_scan()
-            self._reveal_timer = self.root.after(1800, self._reveal_window)
+            self._reveal_timer = self.root.after(2200, self._reveal_window)
         else:
             self._reveal_window()
 
@@ -1429,6 +1740,8 @@ class App:
                 pass
 
     def _close(self):
+        if self.splash:
+            self.splash.destroy()
         self.root.destroy()
 
     # ── title bar drag ───────────────────────────────────────────────────────
@@ -1549,6 +1862,8 @@ class App:
         body.grid_rowconfigure(0, weight=1)
         body.grid_columnconfigure(2, weight=1)
         self._build_sidebar(body)
+        if self.splash:
+            self.splash.pump("Building workspace…")
         tk.Frame(body, bg=C["border"], width=1).grid(row=0, column=1, sticky="ns")
         self._build_main(body)
 
@@ -1902,6 +2217,8 @@ class App:
 
         groups = list(EXTENSION_GROUPS) + [(*CUSTOM_GROUP_META, sorted(self.custom_exts))]
         for gid, title, color, exts in groups:
+            if self.splash:
+                self.splash.pump(f"Loading {title.lower()}…")
             card = tk.Frame(
                 self.ext_sf.inner, bg=C["surface"],
                 highlightthickness=1, highlightbackground=C["border"], bd=0,
@@ -2125,7 +2442,12 @@ class App:
         self.v_detected_only.set(False)
         self._paint_detected_pill()
         self.v_ext_search.set("")
-        self._build_ext_groups()
+        old_splash = self.splash
+        self.splash = None
+        try:
+            self._build_ext_groups()
+        finally:
+            self.splash = old_splash
         self._compute_ext_counts()
         self._refresh_ext_view()
         self.schedule_generate()
@@ -2457,7 +2779,6 @@ class App:
             hs.grid(row=1, column=0, sticky="ew")
             t.configure(xscrollcommand=hs.set)
 
-            # Matching dark corner junction with subtle dot
             corner = tk.Canvas(
                 fr, width=14 if hero_scroll else 11, height=13 if hero_scroll else 11,
                 bg=C["editor"], highlightthickness=0, bd=0,
@@ -2570,7 +2891,6 @@ class App:
         )
         self.out_frame.pack(fill="both", expand=True, padx=18, pady=(0, 4))
 
-        # Floating scroll HUD pill (shown beside the scrollbar only while dragging)
         self.scroll_hud = tk.Frame(
             self.out_frame, bg=C["surface2"], highlightthickness=1,
             highlightbackground=C["accent_bd"], bd=0,
@@ -3091,6 +3411,8 @@ class App:
                     self.scan_files = payload
                     self._compute_ext_counts()
                     self._refresh_ext_view()
+                    if self._waiting_reveal and self.splash:
+                        self.splash.set_status("Extracting files…")
                     self.generate()
                 elif kind == "scan_err" and gen == self.scan_gen:
                     self._set_status(f"Error: {payload}", C["danger"], C["danger"])
