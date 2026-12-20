@@ -2,6 +2,11 @@
 """
 Project Extractor  —  drag & drop a project folder, get prompt-ready code.
 
+  * Custom dark-theme Folder Explorer modal centered over a blurred backdrop
+    when clicking "Browse…" or the drop zone — includes Quick Access, Drives,
+    clickable breadcrumbs + editable path bar, live folder filter, Back/Forward/Up
+    history, hidden-folder toggle, automatic project-folder badges, and keyboard
+    navigation (Enter, Up/Down, Backspace, Ctrl+L, Ctrl+F, Esc)
   * Instant sleek startup splash screen with app logo, name, live loading phase
     text, and a smooth narrow infinite linear glowing loading bar that fades out
     automatically once the entire app is settled and ready
@@ -13,17 +18,7 @@ Project Extractor  —  drag & drop a project folder, get prompt-ready code.
     with an animated dotted rounded border
   * Custom frameless dark title bar (drag, double-click maximize, resize grips,
     minimize/maximize/close vector buttons, Windows taskbar & rounded-corner support)
-  * Flicker-free reveal: main window settles invisibly behind the splash until
-    geometry, sashes, extension badges, token counts, and (if passed on CLI)
-    initial scan/output are completely ready
-  * Smart Extension Manager in the left sidebar:
-      - Search filter, quick presets (All / None / Code / Used / Reset)
-      - "In project only" toggle showing only extensions found in the loaded project
-      - Collapsible language categories with color dots, live file counts, and
-        one-click category toggles
-      - Add single or comma-separated custom extensions (and remove them inline)
-  * Files tab showing every matched file with sizes and per-file mute checkboxes
-  * Options tab with switches, max-size presets, always-include & exclude lists
+  * Smart Extension Manager, Files tab (per-file mute), and Options tab
   * Prompt box ABOVE and BELOW the extracted output (copy everything in one click)
   * Starts maximized to the current monitor work area (respecting the taskbar)
 
@@ -182,6 +177,20 @@ DEFAULT_EXTENSIONS = [
 ]
 DOCS_GROUP_IDS = {"docs"}
 
+PROJECT_MARKERS = (
+    ("manage.py",        "Django",  "#34d399"),
+    ("artisan",          "Laravel", "#a78bfa"),
+    ("Cargo.toml",       "Rust",    "#fb923c"),
+    ("go.mod",           "Go",      "#38bdf8"),
+    ("pyproject.toml",   "Python",  "#60a5fa"),
+    ("requirements.txt", "Python",  "#60a5fa"),
+    ("package.json",     "JS / TS", "#facc15"),
+    ("Gemfile",          "Ruby",    "#fb7185"),
+    ("pom.xml",          "Java",    "#a78bfa"),
+    ("build.gradle",     "Java",    "#a78bfa"),
+    ("composer.json",    "PHP",     "#a78bfa"),
+)
+
 DEFAULT_FILENAMES = {
     "dockerfile", "makefile", "justfile", "procfile",
     "requirements.txt", "requirements-dev.txt", "requirements-test.txt",
@@ -268,6 +277,94 @@ def get_work_area(root, hwnd=None):
         except Exception:
             pass
     return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+
+
+def list_drives():
+    """Return available drives/mount roots quickly without stalling on empty media."""
+    if sys.platform == "win32":
+        try:
+            mask = ctypes.windll.kernel32.GetLogicalDrives()
+            drives = []
+            for i in range(26):
+                if mask & (1 << i):
+                    letter = chr(ord("A") + i)
+                    drives.append((f"Drive ({letter}:)", Path(f"{letter}:\\")))
+            if drives:
+                return drives
+        except Exception:
+            pass
+    roots = [("Root (/)", Path("/"))]
+    for base in ("/Volumes", "/media", "/mnt"):
+        bp = Path(base)
+        if bp.is_dir():
+            try:
+                for child in sorted(bp.iterdir()):
+                    if child.is_dir():
+                        roots.append((child.name, child))
+            except OSError:
+                pass
+    return roots
+
+
+def list_quick_places():
+    """Return common existing user directories for the explorer sidebar."""
+    home = Path.home()
+    candidates = [
+        ("Home",      home),
+        ("Desktop",   home / "Desktop"),
+        ("Documents", home / "Documents"),
+        ("Downloads", home / "Downloads"),
+        ("Projects",  home / "Projects"),
+        ("Code",      home / "Code"),
+        ("Developer", home / "Developer"),
+        ("repos",     home / "source" / "repos"),
+    ]
+    seen, out = set(), []
+    for label, p in candidates:
+        try:
+            if p.is_dir():
+                key = str(p.resolve()).lower()
+                if key not in seen:
+                    seen.add(key)
+                    out.append((label, p.resolve()))
+        except OSError:
+            pass
+    return out
+
+
+def quick_project_badge(folder_path: str):
+    """Cheap shallow filename check to highlight likely code projects in the explorer."""
+    for marker, label, color in PROJECT_MARKERS:
+        try:
+            if os.path.exists(os.path.join(folder_path, marker)):
+                return label, color
+        except OSError:
+            return None
+    return None
+
+
+def fmt_mtime(ts: float) -> str:
+    try:
+        dt = datetime.fromtimestamp(ts)
+        now = datetime.now()
+        if dt.date() == now.date():
+            return dt.strftime("Today %H:%M")
+        return dt.strftime("%Y-%m-%d")
+    except (OSError, ValueError, OverflowError):
+        return ""
+
+
+def is_hidden_entry(entry) -> bool:
+    if entry.name.startswith("."):
+        return True
+    if sys.platform == "win32":
+        try:
+            st = entry.stat(follow_symlinks=False)
+            if getattr(st, "st_file_attributes", 0) & 0x2:  # FILE_ATTRIBUTE_HIDDEN
+                return True
+        except OSError:
+            pass
+    return False
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -501,7 +598,6 @@ class SplashScreen:
     """
     Instant centered obsidian splash card displaying the app logo, name,
     loading phase text, and a sleek narrow infinite glowing linear progress bar.
-    Does NOT set transient(root), so it stays crisp while root is withdrawn.
     """
 
     WIDTH = 420
@@ -532,12 +628,11 @@ class SplashScreen:
         except tk.TclError:
             pass
 
-        # Optional crisp rounded corners on Windows 11
         if sys.platform == "win32":
             try:
                 self.win.update_idletasks()
                 hwnd = ctypes.windll.user32.GetParent(self.win.winfo_id()) or self.win.winfo_id()
-                pref = ctypes.c_int(2)  # DWMWCP_ROUND
+                pref = ctypes.c_int(2)
                 ctypes.windll.dwmapi.DwmSetWindowAttribute(
                     hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref),
                 )
@@ -545,12 +640,8 @@ class SplashScreen:
                 pass
 
         self.canvas = tk.Canvas(
-            self.win,
-            width=self.WIDTH - 2,
-            height=self.HEIGHT - 2,
-            bg=self.BG,
-            highlightthickness=0,
-            bd=0,
+            self.win, width=self.WIDTH - 2, height=self.HEIGHT - 2,
+            bg=self.BG, highlightthickness=0, bd=0,
         )
         self.canvas.pack(padx=1, pady=1)
 
@@ -567,59 +658,39 @@ class SplashScreen:
             pass
 
     def _round_rect(self, x1, y1, x2, y2, r, **kw):
-        pts = rounded_rect_pts(x1, y1, x2, y2, r, segs=10)
-        return self.canvas.create_polygon(pts, **kw)
+        return self.canvas.create_polygon(rounded_rect_pts(x1, y1, x2, y2, r, segs=10), **kw)
 
     def _draw_static(self):
         c = self.canvas
         w = self.WIDTH - 2
         cx = w // 2
 
-        # Top dual-tone gradient accent hairline matching main app title bar
         steps = 40
         seg = w / steps
         for i in range(steps):
             t = i / max(1, steps - 1)
-            if t < 0.45:
-                col = blend(C["accent"], C["cyan"], t / 0.45)
-            else:
-                col = blend(C["cyan"], self.BG, (t - 0.45) / 0.55)
+            col = blend(C["accent"], C["cyan"], t / 0.45) if t < 0.45 else blend(C["cyan"], self.BG, (t - 0.45) / 0.55)
             c.create_rectangle(i * seg, 0, (i + 1) * seg + 1, 2, fill=col, outline=col)
 
-        # Subtle ambient halo behind the logo
         self._round_rect(cx - 34, 24, cx + 34, 92, 18, fill="#12162a", outline="")
         self._round_rect(cx - 29, 29, cx + 29, 87, 15, fill="#191938", outline="")
 
-        # Crisp vector app logo (twin of custom title bar logo)
         self._round_rect(cx - 26, 32, cx + 26, 84, 13, fill=C["accent"], outline=C["accent_hi"], width=1.4)
-        c.create_line(cx - 8, 49, cx - 15, 58, cx - 8, 67,
-                      fill="#ffffff", width=3.0, capstyle="round", joinstyle="round")
-        c.create_line(cx + 8, 49, cx + 15, 58, cx + 8, 67,
-                      fill="#e0f2fe", width=3.0, capstyle="round", joinstyle="round")
-        c.create_line(cx + 3, 47, cx - 3, 69,
-                      fill="#e0f2fe", width=2.4, capstyle="round")
+        c.create_line(cx - 8, 49, cx - 15, 58, cx - 8, 67, fill="#ffffff", width=3.0, capstyle="round", joinstyle="round")
+        c.create_line(cx + 8, 49, cx + 15, 58, cx + 8, 67, fill="#e0f2fe", width=3.0, capstyle="round", joinstyle="round")
+        c.create_line(cx + 3, 47, cx - 3, 69, fill="#e0f2fe", width=2.4, capstyle="round")
 
-        # Program name
         c.create_text(cx, 111, text="Project Extractor", font=self._f_title, fill="#eef2fc")
+        self._status_id = c.create_text(cx, 136, text=self._status, font=self._f_sub, fill=C["muted"])
 
-        # Tiny status label (updated live)
-        self._status_id = c.create_text(
-            cx, 136, text=self._status, font=self._f_sub, fill=C["muted"],
-        )
-
-        # Narrow rounded linear track
         self._bx1 = (w - self.BAR_W) // 2
         self._bx2 = self._bx1 + self.BAR_W
         self._by = 160
         r = self.BAR_H / 2.0
-        c.create_oval(self._bx1, self._by, self._bx1 + self.BAR_H, self._by + self.BAR_H,
-                      fill=self.TRACK, outline="")
-        c.create_oval(self._bx2 - self.BAR_H, self._by, self._bx2, self._by + self.BAR_H,
-                      fill=self.TRACK, outline="")
-        c.create_rectangle(self._bx1 + r, self._by, self._bx2 - r, self._by + self.BAR_H,
-                           fill=self.TRACK, outline="")
+        c.create_oval(self._bx1, self._by, self._bx1 + self.BAR_H, self._by + self.BAR_H, fill=self.TRACK, outline="")
+        c.create_oval(self._bx2 - self.BAR_H, self._by, self._bx2, self._by + self.BAR_H, fill=self.TRACK, outline="")
+        c.create_rectangle(self._bx1 + r, self._by, self._bx2 - r, self._by + self.BAR_H, fill=self.TRACK, outline="")
 
-        # Subtle bottom caption
         c.create_text(cx, 188, text="CODE  TO  PROMPT  WORKSPACE", font=self._f_tag, fill="#404b66")
 
     def _draw_bar(self, elapsed: float):
@@ -638,8 +709,7 @@ class SplashScreen:
         y0 = self._by
         y1 = y0 + self.BAR_H
         segs = 18
-        span_x = x1 - x0
-        step_x = span_x / segs
+        step_x = (x1 - x0) / segs
 
         for i in range(segs):
             u = i / max(1, segs - 1)
@@ -656,10 +726,8 @@ class SplashScreen:
                 k = (u - 0.82) / 0.18
                 col = blend(C["cyan"], "#e6f8ff", k)
                 glow = blend(self.BG, C["cyan"], 0.28 * (1.0 - 0.45 * k))
-            # Delicate 1px ambient glow above & below the narrow bar
             c.create_rectangle(sx0, y0 - 1, sx1, y0, fill=glow, outline="", tags="bar_anim")
             c.create_rectangle(sx0, y1, sx1, y1 + 1, fill=glow, outline="", tags="bar_anim")
-            # Core crisp 3px linear bar
             c.create_rectangle(sx0, y0, sx1, y1, fill=col, outline="", tags="bar_anim")
 
     def elapsed(self) -> float:
@@ -683,7 +751,6 @@ class SplashScreen:
             pass
 
     def pump(self, text: str = None):
-        """Advance bar animation and repaint splash synchronously during startup."""
         if not self.alive():
             return
         if text is not None:
@@ -695,7 +762,6 @@ class SplashScreen:
             self._alive = False
 
     def start_loop(self):
-        """Run smooth ~60fps animation via Tk event loop while waiting on scans."""
         if not self.alive() or self._anim_job:
             return
 
@@ -720,7 +786,6 @@ class SplashScreen:
             self._anim_job = None
 
     def fade_out_and_close(self, on_done=None):
-        """Fade splash smoothly to transparent and destroy it."""
         if not self.alive():
             if on_done:
                 on_done()
@@ -771,14 +836,7 @@ class SplashScreen:
 #  Custom Dark Widgets
 # ─────────────────────────────────────────────────────────────────────────────
 class ModernScrollbar(tk.Canvas):
-    """
-    Sleek rounded-pill Canvas scrollbar with:
-      * Smooth razor-sharp circular pill endcaps (never blocky rectangles)
-      * Subtle thin resting state -> wider glowing accent state on hover/drag
-      * Auto-hiding thumb when content fits inside the viewport
-      * Optional file-header marker ticks inside the track (vertical hero mode)
-      * Optional drag callback for showing a live floating scroll HUD pill
-    """
+    """Sleek rounded-pill Canvas scrollbar with hover expansion, glow & optional markers."""
 
     def __init__(
         self,
@@ -1033,14 +1091,14 @@ class ModernScrollbar(tk.Canvas):
 class ScrollFrame(tk.Frame):
     """Vertically scrollable frame with sleek rounded-pill scrollbar."""
 
-    def __init__(self, master, bg):
+    def __init__(self, master, bg, pill_idle=4, pill_active=6, thickness=10, show_border=False):
         super().__init__(master, bg=bg)
         self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
         self.canvas._sf = self
         self.sb = ModernScrollbar(
             self, orient="vertical", command=self.canvas.yview,
-            bg=bg, thickness=10, pill_idle=4, pill_active=6,
-            show_border=False, glow=False,
+            bg=bg, thickness=thickness, pill_idle=pill_idle, pill_active=pill_active,
+            show_border=show_border, glow=False,
         )
         self.canvas.configure(yscrollcommand=self.sb.set)
         self.sb.pack(side="right", fill="y", padx=(2, 0))
@@ -1058,6 +1116,25 @@ class ScrollFrame(tk.Frame):
 
     def scroll_top(self):
         self.canvas.yview_moveto(0)
+
+    def ensure_visible(self, widget):
+        try:
+            self.canvas.update_idletasks()
+            total_h = max(1, self.inner.winfo_reqheight())
+            view_h = max(1, self.canvas.winfo_height())
+            if total_h <= view_h:
+                return
+            wy = widget.winfo_y()
+            wh = widget.winfo_height()
+            lo, hi = self.canvas.yview()
+            top_px = lo * total_h
+            bot_px = hi * total_h
+            if wy < top_px:
+                self.canvas.yview_moveto(max(0.0, wy / total_h))
+            elif wy + wh > bot_px:
+                self.canvas.yview_moveto(min(1.0, (wy + wh - view_h) / total_h))
+        except tk.TclError:
+            pass
 
 
 class FlowFrame(tk.Frame):
@@ -1393,6 +1470,834 @@ class ExtChip(tk.Frame):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+#  Custom Dark Folder Explorer Modal Overlay
+# ─────────────────────────────────────────────────────────────────────────────
+class FolderExplorerOverlay:
+    """
+    Beautiful centered obsidian dark-theme directory picker rendered directly
+    inside the app over a blurred backdrop (with fallback dot-matrix veil).
+    """
+
+    def __init__(self, app):
+        self.app = app
+        self.outer = app.outer
+        self.active = False
+        self.current_dir = Path.home()
+        self.selected_dir = None
+        self.history = []
+        self.hist_idx = -1
+        self.show_hidden = False
+        self.editing_path = False
+        self._photo = None
+        self._rows = []          # [(Path, frame, subwidgets, base_bg, border_col), ...]
+        self._places = []        # [(Path, frame, label, bar), ...]
+        self._row_idx = -1
+        self._on_select = None
+        self._card_rect = (0, 0, 800, 540)
+
+        # Blurred/dimmed full-window backdrop (click outside card closes modal)
+        self.backdrop = tk.Canvas(self.outer, bg=C["bg_deep"], highlightthickness=0, bd=0)
+        self.backdrop.bind("<Button-1>", lambda e: self.close())
+
+        # Centered modal card
+        self.card = tk.Frame(
+            self.outer, bg=C["bg"], highlightthickness=1,
+            highlightbackground=C["border2"], bd=0,
+        )
+        self._build_card()
+
+    def _build_card(self):
+        app = self.app
+        self.card.grid_rowconfigure(3, weight=1)
+        self.card.grid_columnconfigure(0, weight=1)
+
+        # Row 0: Header
+        hdr = tk.Frame(self.card, bg=C["bg_deep"], height=54)
+        hdr.grid(row=0, column=0, sticky="ew")
+        hdr.pack_propagate(False)
+
+        icon_box = tk.Canvas(hdr, width=32, height=32, bg=C["bg_deep"], highlightthickness=0)
+        icon_box.pack(side="left", padx=(16, 10), pady=11)
+        icon_box.create_polygon(rounded_rect_pts(1, 1, 31, 31, 8, segs=8), fill=C["accent_bg"], outline="")
+        icon_box.create_line(*rounded_rect_pts(1, 1, 31, 31, 8, segs=8), fill=C["accent_bd"], width=1.1)
+        app._draw_folder_icon(icon_box, 16, 16, scale=0.48, fill=C["accent_bg"], edge=C["accent_hi"])
+
+        title_col = tk.Frame(hdr, bg=C["bg_deep"])
+        title_col.pack(side="left", fill="y", pady=9)
+        tk.Label(title_col, text="Select Project Folder", bg=C["bg_deep"], fg=C["text"], font=app.f_tb, anchor="w").pack(anchor="w")
+        tk.Label(title_col, text="Double-click a folder to open · Enter to select", bg=C["bg_deep"], fg=C["muted"], font=app.f_s, anchor="w").pack(anchor="w")
+
+        close_btn = tk.Canvas(hdr, width=34, height=34, bg=C["bg_deep"], highlightthickness=0, cursor="hand2")
+        close_btn.pack(side="right", padx=12, pady=10)
+
+        def draw_close(hover=False):
+            close_btn.delete("all")
+            if hover:
+                close_btn.create_polygon(rounded_rect_pts(2, 2, 32, 32, 7, segs=6), fill=C["danger_bg"], outline="")
+            fg = C["danger"] if hover else C["muted"]
+            close_btn.create_line(12, 12, 22, 22, fill=fg, width=1.6, capstyle="round")
+            close_btn.create_line(22, 12, 12, 22, fill=fg, width=1.6, capstyle="round")
+
+        draw_close(False)
+        close_btn.bind("<Enter>", lambda e: draw_close(True))
+        close_btn.bind("<Leave>", lambda e: draw_close(False))
+        close_btn.bind("<Button-1>", lambda e: self.close())
+
+        # Row 1: Gradient accent hairline
+        self.grad_line = tk.Canvas(self.card, height=2, bg=C["bg_deep"], highlightthickness=0, bd=0)
+        self.grad_line.grid(row=1, column=0, sticky="ew")
+        self.grad_line.bind("<Configure>", lambda e: self._draw_grad_line())
+
+        # Row 2: Navigation & Breadcrumb / Editable Path bar
+        nav = tk.Frame(self.card, bg=C["panel"], height=48)
+        nav.grid(row=2, column=0, sticky="ew")
+        nav.pack_propagate(False)
+
+        nbtns = tk.Frame(nav, bg=C["panel"])
+        nbtns.pack(side="left", padx=(14, 8), pady=9)
+        self.btn_back = self._nav_btn(nbtns, "←", self.go_back)
+        self.btn_fwd = self._nav_btn(nbtns, "→", self.go_forward)
+        self.btn_up = self._nav_btn(nbtns, "↑", self.go_up)
+        self.btn_ref = self._nav_btn(nbtns, "↻", lambda: self._load_dir(self.current_dir, push_hist=False))
+        for b in (self.btn_back, self.btn_fwd, self.btn_up, self.btn_ref):
+            b.pack(side="left", padx=(0, 3))
+
+        # Path container (switches between clickable breadcrumbs & editable Entry)
+        self.path_box = tk.Frame(
+            nav, bg=C["editor"], highlightthickness=1,
+            highlightbackground=C["border"], highlightcolor=C["accent"],
+        )
+        self.path_box.pack(side="left", fill="x", expand=True, padx=(0, 14), pady=8, ipady=1)
+
+        self.crumbs_frame = tk.Frame(self.path_box, bg=C["editor"], cursor="xterm")
+        self.crumbs_frame.pack(side="left", fill="both", expand=True, padx=(6, 2))
+        self.crumbs_frame.bind("<Button-1>", lambda e: self._enter_path_edit())
+
+        self.edit_path_btn = tk.Label(
+            self.path_box, text="✎", bg=C["editor"], fg=C["muted"],
+            font=(app.f_ui, 10), padx=8, cursor="hand2",
+        )
+        self.edit_path_btn.pack(side="right", fill="y")
+        self.edit_path_btn.bind("<Enter>", lambda e: self.edit_path_btn.configure(fg=C["cyan"]))
+        self.edit_path_btn.bind("<Leave>", lambda e: self.edit_path_btn.configure(fg=C["muted"]))
+        self.edit_path_btn.bind("<Button-1>", lambda e: self._enter_path_edit())
+
+        self.v_path = tk.StringVar()
+        self.path_entry = tk.Entry(
+            self.path_box, textvariable=self.v_path, bg=C["editor"], fg=C["text"],
+            insertbackground=C["cyan"], relief="flat", bd=0, font=app.f_code_s,
+            highlightthickness=0,
+        )
+        self.path_entry.bind("<Return>", self._commit_path_edit)
+        self.path_entry.bind("<Escape>", self._cancel_path_edit)
+        self.path_entry.bind("<FocusOut>", lambda e: self._cancel_path_edit() if self.editing_path else None)
+
+        # Row 3: Body (Places sidebar | Folder browser pane)
+        body = tk.Frame(self.card, bg=C["bg"])
+        body.grid(row=3, column=0, sticky="nsew")
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(2, weight=1)
+
+        # Thin separator under nav bar
+        tk.Frame(self.card, bg=C["border"], height=1).place(in_=body, x=0, y=0, relwidth=1.0)
+
+        # Left sidebar: Quick Access & Drives
+        side = tk.Frame(body, bg=C["panel"], width=192)
+        side.grid(row=0, column=0, sticky="ns")
+        side.grid_propagate(False)
+        side.pack_propagate(False)
+        self.places_sf = ScrollFrame(side, C["panel"], pill_idle=3, pill_active=5, thickness=8)
+        self.places_sf.pack(fill="both", expand=True, padx=(8, 4), pady=(10, 8))
+
+        tk.Frame(body, bg=C["border"], width=1).grid(row=0, column=1, sticky="ns")
+
+        # Right pane: Toolbar + Folder list
+        right = tk.Frame(body, bg=C["bg"])
+        right.grid(row=0, column=2, sticky="nsew")
+        right.grid_rowconfigure(2, weight=1)
+        right.grid_columnconfigure(0, weight=1)
+
+        tb = tk.Frame(right, bg=C["surface_alt"], height=40)
+        tb.grid(row=0, column=0, sticky="ew")
+        tb.pack_propagate(False)
+
+        self.dir_meta = tk.Label(tb, text="", bg=C["surface_alt"], fg=C["muted"], font=app.f_s)
+        self.dir_meta.pack(side="left", padx=(14, 8))
+
+        # Search filter box
+        flt_box = tk.Frame(
+            tb, bg=C["editor"], highlightthickness=1,
+            highlightbackground=C["border"], highlightcolor=C["accent"],
+        )
+        flt_box.pack(side="right", padx=(6, 12), pady=6)
+        tk.Label(flt_box, text="⌕", bg=C["editor"], fg=C["muted"], font=(app.f_ui, 10)).pack(side="left", padx=(7, 3))
+        self.v_filter = tk.StringVar()
+        self.filter_entry = tk.Entry(
+            flt_box, textvariable=self.v_filter, width=20,
+            bg=C["editor"], fg=C["text"], insertbackground=C["cyan"],
+            relief="flat", bd=0, font=app.f_s,
+        )
+        self.filter_entry.pack(side="left", ipady=3, padx=(0, 2))
+        self.filter_clear = tk.Label(
+            flt_box, text="×", bg=C["editor"], fg=C["muted"],
+            font=(app.f_ui, 10), padx=5, cursor="hand2",
+        )
+        self.filter_clear.bind("<Button-1>", lambda e: self.v_filter.set(""))
+        self.filter_clear.bind("<Enter>", lambda e: self.filter_clear.configure(fg=C["text"]))
+        self.filter_clear.bind("<Leave>", lambda e: self.filter_clear.configure(fg=C["muted"]))
+        self.filter_ph = tk.Label(
+            flt_box, text="Filter folders…", bg=C["editor"], fg=C["dim"], font=app.f_s, cursor="xterm",
+        )
+        self.filter_ph.place(x=24, rely=0.5, anchor="w")
+        self.filter_ph.bind("<Button-1>", lambda e: self.filter_entry.focus_set())
+        self.filter_entry.bind("<FocusIn>", lambda e: self.filter_ph.place_forget())
+        self.filter_entry.bind("<FocusOut>", lambda e: self._sync_filter_ph())
+        self.v_filter.trace_add("write", self._on_filter_change)
+
+        # Hidden-folders toggle pill
+        self.hid_pill = tk.Frame(
+            tb, bg=C["surface"], highlightthickness=1,
+            highlightbackground=C["border"], cursor="hand2",
+        )
+        self.hid_pill.pack(side="right", pady=8)
+        self.hid_lbl = tk.Label(
+            self.hid_pill, text="Hidden", bg=C["surface"], fg=C["muted"],
+            font=app.f_s, padx=8, pady=2, cursor="hand2",
+        )
+        self.hid_lbl.pack()
+        for w in (self.hid_pill, self.hid_lbl):
+            w.bind("<Button-1>", lambda e: self._toggle_hidden())
+
+        tk.Frame(right, bg=C["border"], height=1).grid(row=1, column=0, sticky="ew")
+
+        # Scrollable folder list
+        self.list_sf = ScrollFrame(right, C["bg"], pill_idle=5, pill_active=7, thickness=12, show_border=True)
+        self.list_sf.grid(row=2, column=0, sticky="nsew", padx=(4, 0), pady=(4, 4))
+        self.list_sf.canvas.bind("<Button-1>", lambda e: self._select_row(-1))
+        self.list_sf.inner.bind("<Button-1>", lambda e: self._select_row(-1))
+
+        # Row 4: Footer divider + Action Footer
+        tk.Frame(self.card, bg=C["border"], height=1).grid(row=4, column=0, sticky="ew")
+        foot = tk.Frame(self.card, bg=C["bg_deep"], height=58)
+        foot.grid(row=5, column=0, sticky="ew")
+        foot.pack_propagate(False)
+
+        sel_wrap = tk.Frame(
+            foot, bg=C["surface"], highlightthickness=1,
+            highlightbackground=C["border"],
+        )
+        sel_wrap.pack(side="left", fill="x", expand=True, padx=(16, 12), pady=12)
+        tk.Label(sel_wrap, text="SELECTED", bg=C["surface"], fg=C["dim"], font=app.f_h, padx=9).pack(side="left")
+        self.sel_lbl = tk.Label(
+            sel_wrap, text="", bg=C["surface"], fg=C["text2"],
+            font=app.f_code_s, anchor="w", padx=4,
+        )
+        self.sel_lbl.pack(side="left", fill="x", expand=True, padx=(0, 8), pady=5)
+
+        btns = tk.Frame(foot, bg=C["bg_deep"])
+        btns.pack(side="right", padx=(0, 16), pady=12)
+        ActionButton(btns, "Cancel", self.close, "subtle", app.f_b, padx=14, pady=6).pack(side="left", padx=(0, 8))
+        ActionButton(btns, "Select Folder", self.confirm, "primary", app.f_b, padx=18, pady=6).pack(side="left")
+
+        # Keyboard shortcuts scoped while modal is open
+        for widget in (self.card, self.list_sf.canvas, self.filter_entry):
+            widget.bind("<Up>", lambda e: self._move_sel(-1))
+            widget.bind("<Down>", lambda e: self._move_sel(1))
+        self.filter_entry.bind("<Return>", lambda e: self.confirm())
+        self.filter_entry.bind("<Escape>", lambda e: self.close())
+
+    def _nav_btn(self, parent, symbol, cmd):
+        f = tk.Frame(
+            parent, bg=C["surface"], width=28, height=28,
+            highlightthickness=1, highlightbackground=C["border"], cursor="hand2",
+        )
+        f.pack_propagate(False)
+        l = tk.Label(f, text=symbol, bg=C["surface"], fg=C["text2"], font=self.app.f_b, cursor="hand2")
+        l.pack(fill="both", expand=True)
+        f._lbl = l
+        f._enabled = True
+
+        def enter(_e):
+            if f._enabled:
+                f.configure(bg=C["surface2"], highlightbackground=C["border2"])
+                l.configure(bg=C["surface2"], fg=C["text"])
+
+        def leave(_e):
+            f.configure(bg=C["surface"], highlightbackground=C["border"])
+            l.configure(bg=C["surface"], fg=C["text2"] if f._enabled else C["dim"])
+
+        def click(_e):
+            if f._enabled:
+                cmd()
+
+        for w in (f, l):
+            w.bind("<Enter>", enter)
+            w.bind("<Leave>", leave)
+            w.bind("<Button-1>", click)
+        return f
+
+    def _set_nav_enabled(self, btn, enabled: bool):
+        btn._enabled = enabled
+        btn.configure(cursor="hand2" if enabled else "arrow")
+        btn._lbl.configure(fg=C["text2"] if enabled else C["dim"], cursor="hand2" if enabled else "arrow")
+
+    def _draw_grad_line(self):
+        c = self.grad_line
+        c.delete("all")
+        w = c.winfo_width()
+        if w < 10:
+            return
+        steps = 44
+        seg = w / steps
+        for i in range(steps):
+            t = i / max(1, steps - 1)
+            col = blend(C["accent"], C["cyan"], t / 0.48) if t < 0.48 else blend(C["cyan"], C["border"], (t - 0.48) / 0.52)
+            c.create_rectangle(i * seg, 0, (i + 1) * seg + 1, 2, fill=col, outline=col)
+
+    # ── Open / Close / Layout ────────────────────────────────────────────────
+    def _compute_card_rect(self):
+        ow = max(400, self.outer.winfo_width())
+        oh = max(300, self.outer.winfo_height())
+        cw = min(max(680, int(ow * 0.62)), 880, ow - 56)
+        ch = min(max(460, int(oh * 0.68)), 610, oh - 64)
+        cx1 = (ow - cw) // 2
+        cy1 = (oh - ch) // 2
+        return ow, oh, cx1, cy1, cw, ch
+
+    def _paint_backdrop(self):
+        ow, oh, cx1, cy1, cw, ch = self._card_rect
+        c = self.backdrop
+        c.delete("all")
+        self._photo = self.app._build_blurred_backdrop_only(ow, oh, cx1, cy1, cx1 + cw, cy1 + ch)
+        if self._photo is not None:
+            c.create_image(0, 0, image=self._photo, anchor="nw")
+        else:
+            c.configure(bg="#060810")
+            step = max(28, int(max(ow, oh) / 48))
+            for gx in range(step // 2, ow, step):
+                for gy in range(step // 2, oh, step):
+                    c.create_oval(gx - 1, gy - 1, gx + 1, gy + 1, fill="#151d30", outline="")
+        # Soft dark shadow border immediately surrounding the centered modal card
+        for pad, col in ((10, "#05070c"), (4, "#0d1220")):
+            pts = rounded_rect_pts(cx1 - pad, cy1 - pad, cx1 + cw + pad, cy1 + ch + pad, 6 + pad // 2, segs=8)
+            c.create_polygon(pts, fill=col, outline="")
+
+    def reposition(self):
+        if not self.active:
+            return
+        self._card_rect = self._compute_card_rect()
+        _ow, _oh, cx1, cy1, cw, ch = self._card_rect
+        self.card.place(x=cx1, y=cy1, width=cw, height=ch)
+        self.backdrop.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+        self.backdrop.lift()
+        self.card.lift()
+        self._draw_grad_line()
+        self._render_breadcrumbs()
+        self._update_selected_label()
+
+    def open(self, initial_dir: Path, preselect: Path = None, on_select=None):
+        if self.active:
+            return
+        self._on_select = on_select
+        self.editing_path = False
+        self.path_entry.pack_forget()
+        self.crumbs_frame.pack(side="left", fill="both", expand=True, padx=(6, 2))
+        self.edit_path_btn.pack(side="right", fill="y")
+
+        # Hide transient overlays before grabbing crisp blurred background
+        self.app.scroll_hud.place_forget()
+        self.app.toast_frame.place_forget()
+        self.app.outer.update_idletasks()
+
+        self._card_rect = self._compute_card_rect()
+        self._paint_backdrop()
+
+        self.active = True
+        self.history = []
+        self.hist_idx = -1
+        self.v_filter.set("")
+        self._build_places()
+
+        _ow, _oh, cx1, cy1, cw, ch = self._card_rect
+        self.backdrop.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+        self.card.place(x=cx1, y=cy1, width=cw, height=ch)
+        self.backdrop.lift()
+        self.card.lift()
+
+        target = initial_dir if (initial_dir and initial_dir.is_dir()) else Path.home()
+        self._load_dir(target.resolve(), push_hist=True, preselect=preselect)
+        self._draw_grad_line()
+        try:
+            self.card.focus_set()
+        except tk.TclError:
+            pass
+
+    def close(self):
+        if not self.active:
+            return
+        self.active = False
+        self.editing_path = False
+        self.backdrop.place_forget()
+        self.card.place_forget()
+        self._photo = None
+        try:
+            self.app.root.focus_set()
+        except tk.TclError:
+            pass
+
+    def confirm(self):
+        if not self.active:
+            return
+        chosen = self.selected_dir or self.current_dir
+        if chosen and chosen.is_dir():
+            cb = self._on_select
+            self.close()
+            if cb:
+                cb(chosen)
+
+    def handle_escape(self):
+        if self.editing_path:
+            self._cancel_path_edit()
+        else:
+            self.close()
+
+    def handle_key_shortcut(self, action):
+        if not self.active:
+            return
+        if action == "edit_path":
+            self._enter_path_edit()
+        elif action == "filter":
+            self.filter_entry.focus_set()
+        elif action == "up":
+            if not self.editing_path and self.app.root.focus_get() is not self.filter_entry:
+                self.go_up()
+        elif action == "confirm":
+            if not self.editing_path:
+                self.confirm()
+
+    # ── Places Sidebar ───────────────────────────────────────────────────────
+    def _build_places(self):
+        inner = self.places_sf.inner
+        for w in inner.winfo_children():
+            w.destroy()
+        self._places = []
+
+        def add_section(title, top=6):
+            tk.Label(
+                inner, text=title, bg=C["panel"], fg=C["dim"],
+                font=self.app.f_h, anchor="w",
+            ).pack(fill="x", padx=8, pady=(top, 4))
+
+        def add_item(label, path: Path, dot_color):
+            row = tk.Frame(inner, bg=C["panel"], cursor="hand2")
+            row.pack(fill="x", pady=1)
+            bar = tk.Frame(row, bg=C["panel"], width=3)
+            bar.pack(side="left", fill="y")
+            dot = tk.Canvas(row, width=10, height=10, bg=C["panel"], highlightthickness=0, cursor="hand2")
+            dot.pack(side="left", padx=(7, 6), pady=7)
+            dot.create_oval(2, 2, 8, 8, fill=dot_color, outline=dot_color)
+            lbl = tk.Label(
+                row, text=label, bg=C["panel"], fg=C["text2"],
+                font=self.app.f, anchor="w", cursor="hand2",
+            )
+            lbl.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+            def on_click(_e, p=path):
+                self._load_dir(p, push_hist=True)
+
+            def on_enter(_e, r=row, d=dot, l=lbl, b=bar, p=path):
+                if self.current_dir != p:
+                    for ww in (r, d, l):
+                        ww.configure(bg=C["surface"])
+                    b.configure(bg=C["surface"])
+
+            def on_leave(_e):
+                self._paint_places()
+
+            for w in (row, dot, lbl):
+                w.bind("<Button-1>", on_click)
+                w.bind("<Enter>", on_enter)
+                w.bind("<Leave>", on_leave)
+            self._places.append((path, row, bar, dot, lbl))
+
+        add_section("QUICK ACCESS", top=2)
+        for label, p in list_quick_places():
+            add_item(label, p, C["cyan"] if label == "Home" else C["accent"])
+
+        if self.app.project_path and self.app.project_path.is_dir():
+            add_section("CURRENT PROJECT", top=14)
+            short = self.app.project_path.name
+            if len(short) > 18:
+                short = short[:17] + "…"
+            add_item(short, self.app.project_path, C["success"])
+
+        drives = list_drives()
+        if drives:
+            add_section("DRIVES", top=14)
+            for label, p in drives:
+                add_item(label, p, C["muted"])
+
+    def _paint_places(self):
+        cur = str(self.current_dir).lower()
+        for path, row, bar, dot, lbl in self._places:
+            active = str(path).lower() == cur
+            bg = C["accent_bg"] if active else C["panel"]
+            bar_col = C["accent"] if active else C["panel"]
+            fg = C["text"] if active else C["text2"]
+            row.configure(bg=bg)
+            bar.configure(bg=bar_col)
+            dot.configure(bg=bg)
+            lbl.configure(bg=bg, fg=fg)
+
+    # ── Navigation / Breadcrumbs / Editable Path ─────────────────────────────
+    def _update_nav_buttons(self):
+        self._set_nav_enabled(self.btn_back, self.hist_idx > 0)
+        self._set_nav_enabled(self.btn_fwd, self.hist_idx < len(self.history) - 1)
+        self._set_nav_enabled(self.btn_up, self.current_dir.parent != self.current_dir)
+
+    def go_back(self):
+        if self.hist_idx > 0:
+            self.hist_idx -= 1
+            self._load_dir(self.history[self.hist_idx], push_hist=False)
+
+    def go_forward(self):
+        if self.hist_idx < len(self.history) - 1:
+            self.hist_idx += 1
+            self._load_dir(self.history[self.hist_idx], push_hist=False)
+
+    def go_up(self):
+        parent = self.current_dir.parent
+        if parent != self.current_dir:
+            self._load_dir(parent, push_hist=True, preselect=self.current_dir)
+
+    def _enter_path_edit(self):
+        if self.editing_path:
+            return
+        self.editing_path = True
+        self.crumbs_frame.pack_forget()
+        self.edit_path_btn.pack_forget()
+        self.v_path.set(str(self.current_dir))
+        self.path_box.configure(highlightbackground=C["accent"])
+        self.path_entry.pack(side="left", fill="both", expand=True, padx=8)
+        self.path_entry.focus_set()
+        self.path_entry.selection_range(0, "end")
+
+    def _cancel_path_edit(self, _e=None):
+        if not self.editing_path:
+            return "break"
+        self.editing_path = False
+        self.path_entry.pack_forget()
+        self.path_box.configure(highlightbackground=C["border"])
+        self.crumbs_frame.pack(side="left", fill="both", expand=True, padx=(6, 2))
+        self.edit_path_btn.pack(side="right", fill="y")
+        self.card.focus_set()
+        return "break"
+
+    def _commit_path_edit(self, _e=None):
+        raw = self.v_path.get().strip().strip('"')
+        if not raw:
+            self._cancel_path_edit()
+            return "break"
+        try:
+            target = Path(os.path.expanduser(raw)).resolve()
+            if target.is_dir():
+                self._cancel_path_edit()
+                self._load_dir(target, push_hist=True)
+                return "break"
+        except OSError:
+            pass
+        self.path_box.configure(highlightbackground=C["danger"])
+        self.app.toast("Folder path not found", C["danger"])
+        return "break"
+
+    def _render_breadcrumbs(self):
+        for w in self.crumbs_frame.winfo_children():
+            w.destroy()
+
+        parts = self.current_dir.parts
+        if not parts:
+            return
+        # Build cumulative (label, Path) list
+        crumbs = []
+        acc = Path(parts[0])
+        lbl0 = parts[0].rstrip("\\/") or "/"
+        crumbs.append((lbl0, acc))
+        for part in parts[1:]:
+            acc = acc / part
+            crumbs.append((part, acc))
+
+        # Collapse middle segments if path is very deep
+        if len(crumbs) > 5:
+            shown = [crumbs[0], ("…", None)] + crumbs[-3:]
+        else:
+            shown = crumbs
+
+        for i, (label, path) in enumerate(shown):
+            if i > 0:
+                tk.Label(
+                    self.crumbs_frame, text="›", bg=C["editor"],
+                    fg=C["dim"], font=self.app.f_s, padx=2,
+                ).pack(side="left")
+            is_last = (i == len(shown) - 1)
+            seg = tk.Label(
+                self.crumbs_frame,
+                text=label,
+                bg=C["editor"],
+                fg=C["text"] if is_last else C["muted"],
+                font=self.app.f_b if is_last else self.app.f_s,
+                padx=4, pady=2,
+                cursor="hand2" if path else "xterm",
+            )
+            seg.pack(side="left")
+            if path is not None:
+                seg.bind("<Button-1>", lambda e, p=path: self._load_dir(p, push_hist=True))
+                seg.bind("<Enter>", lambda e, w=seg: w.configure(bg=C["surface2"], fg=C["text"]))
+                seg.bind("<Leave>", lambda e, w=seg, last=is_last: w.configure(
+                    bg=C["editor"], fg=C["text"] if last else C["muted"],
+                ))
+            else:
+                seg.bind("<Button-1>", lambda e: self._enter_path_edit())
+
+    # ── Filter & Hidden Controls ─────────────────────────────────────────────
+    def _sync_filter_ph(self):
+        if self.v_filter.get():
+            self.filter_ph.place_forget()
+        else:
+            self.filter_ph.place(x=24, rely=0.5, anchor="w")
+
+    def _on_filter_change(self, *_):
+        if self.v_filter.get():
+            self.filter_ph.place_forget()
+            self.filter_clear.pack(side="right")
+        else:
+            self.filter_clear.pack_forget()
+            if self.app.root.focus_get() is not self.filter_entry:
+                self.filter_ph.place(x=24, rely=0.5, anchor="w")
+        if self.active:
+            self._render_dir_rows()
+
+    def _toggle_hidden(self):
+        self.show_hidden = not self.show_hidden
+        if self.show_hidden:
+            self.hid_pill.configure(bg=C["cyan_bg"], highlightbackground=C["cyan_bd"])
+            self.hid_lbl.configure(bg=C["cyan_bg"], fg=C["cyan"])
+        else:
+            self.hid_pill.configure(bg=C["surface"], highlightbackground=C["border"])
+            self.hid_lbl.configure(bg=C["surface"], fg=C["muted"])
+        self._load_dir(self.current_dir, push_hist=False, preselect=self.selected_dir)
+
+    # ── Directory Loading & Rendering ────────────────────────────────────────
+    def _load_dir(self, path: Path, push_hist=True, preselect: Path = None):
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        self.current_dir = resolved
+        if push_hist:
+            self.history = self.history[: self.hist_idx + 1]
+            if not self.history or self.history[-1] != resolved:
+                self.history.append(resolved)
+                self.hist_idx = len(self.history) - 1
+        self._update_nav_buttons()
+        self._render_breadcrumbs()
+        self._paint_places()
+
+        self._dir_error = None
+        self._all_dirs = []
+        self._file_count = 0
+        try:
+            with os.scandir(resolved) as it:
+                for entry in it:
+                    try:
+                        hidden = is_hidden_entry(entry)
+                        if hidden and not self.show_hidden:
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            try:
+                                mtime = entry.stat(follow_symlinks=False).st_mtime
+                            except OSError:
+                                mtime = 0.0
+                            self._all_dirs.append((entry.name, Path(entry.path), mtime, hidden))
+                        else:
+                            self._file_count += 1
+                    except OSError:
+                        continue
+            self._all_dirs.sort(key=lambda item: item[0].lower())
+        except PermissionError:
+            self._dir_error = "Access denied — you don't have permission to open this folder."
+        except OSError as ex:
+            self._dir_error = f"Could not read folder: {ex}"
+
+        self.selected_dir = preselect if (preselect and preselect.is_dir() and preselect.parent == resolved) else None
+        self._render_dir_rows()
+        self.list_sf.scroll_top()
+
+    def _render_dir_rows(self):
+        inner = self.list_sf.inner
+        for w in inner.winfo_children():
+            w.destroy()
+        self._rows = []
+        self._row_idx = -1
+
+        if self._dir_error:
+            self.dir_meta.configure(text="Unavailable")
+            tk.Label(
+                inner, text=self._dir_error, bg=C["bg"], fg=C["danger"],
+                font=self.app.f, pady=40, wraplength=420, justify="center",
+            ).pack(fill="x")
+            self._update_selected_label()
+            return
+
+        q = self.v_filter.get().strip().lower()
+        items = [d for d in self._all_dirs if (not q or q in d[0].lower())]
+
+        total_d = len(self._all_dirs)
+        if q:
+            meta = f"{len(items)} / {total_d} folders  ·  {self._file_count} files"
+        else:
+            meta = f"{total_d} folder{'s' if total_d != 1 else ''}  ·  {self._file_count} file{'s' if self._file_count != 1 else ''}"
+        self.dir_meta.configure(text=meta)
+
+        if not items:
+            msg = "No folders match your filter." if q else "This folder has no subfolders.\nClick “Select Folder” to use this directory."
+            tk.Label(
+                inner, text=msg, bg=C["bg"], fg=C["muted"],
+                font=self.app.f, pady=44, justify="center",
+            ).pack(fill="x")
+            self._update_selected_label()
+            return
+
+        limit = 250
+        badge_scan_limit = 90
+        for idx, (name, path, mtime, hidden) in enumerate(items[:limit]):
+            badge = quick_project_badge(str(path)) if idx < badge_scan_limit else None
+            icon_col = badge[1] if badge else ("#4a5878" if hidden else "#6d84b0")
+            icon_fill = blend(C["surface"], icon_col, 0.22 if badge else 0.12)
+
+            row = tk.Frame(
+                inner, bg=C["bg"], highlightthickness=1,
+                highlightbackground=C["bg"], cursor="hand2",
+            )
+            row.pack(fill="x", padx=6, pady=1)
+
+            ic = tk.Canvas(row, width=26, height=22, bg=C["bg"], highlightthickness=0, cursor="hand2")
+            ic.pack(side="left", padx=(8, 8), pady=6)
+            self.app._draw_folder_icon(ic, 13, 11, scale=0.46, fill=icon_fill, edge=icon_col)
+
+            disp_name = name if len(name) <= 44 else name[:43] + "…"
+            lbl = tk.Label(
+                row, text=disp_name, bg=C["bg"],
+                fg=C["muted"] if hidden else C["text"],
+                font=self.app.f_b if badge else self.app.f, anchor="w", cursor="hand2",
+            )
+            lbl.pack(side="left", fill="x", expand=True)
+
+            sub_widgets = [ic, lbl]
+            if badge:
+                b_lbl, b_col = badge
+                bp = tk.Label(
+                    row, text=b_lbl, bg=blend(C["bg"], b_col, 0.16),
+                    fg=blend(C["text"], b_col, 0.35), font=self.app.f_code_s,
+                    padx=6, pady=1, highlightthickness=1,
+                    highlightbackground=blend(C["border"], b_col, 0.45),
+                    cursor="hand2",
+                )
+                bp.pack(side="left", padx=(6, 10))
+                bp._is_badge = True
+                bp._badge_bg = blend(C["bg"], b_col, 0.16)
+                sub_widgets.append(bp)
+
+            dt = tk.Label(
+                row, text=fmt_mtime(mtime), bg=C["bg"],
+                fg=C["dim"], font=self.app.f_code_s, padx=6, cursor="hand2",
+            )
+            dt.pack(side="right")
+            chev = tk.Label(
+                row, text="›", bg=C["bg"], fg=C["bg"],
+                font=self.app.f_m, padx=6, cursor="hand2",
+            )
+            chev.pack(side="right")
+            sub_widgets.extend([dt, chev])
+
+            row_idx = len(self._rows)
+            self._rows.append((path, row, sub_widgets, chev))
+
+            def bind_all(w, ri=row_idx, p=path):
+                w.bind("<Button-1>", lambda e, idx_=ri: self._select_row(idx_))
+                w.bind("<Double-Button-1>", lambda e, p_=p: self._load_dir(p_, push_hist=True))
+                w.bind("<Enter>", lambda e, idx_=ri: self._hover_row(idx_, True))
+                w.bind("<Leave>", lambda e, idx_=ri: self._hover_row(idx_, False))
+
+            for w in [row] + sub_widgets:
+                bind_all(w)
+
+            if self.selected_dir and path == self.selected_dir:
+                self._row_idx = row_idx
+
+        if len(items) > limit:
+            tk.Label(
+                inner, text=f"Showing first {limit} of {len(items)} folders — use filter to narrow.",
+                bg=C["bg"], fg=C["dim"], font=self.app.f_s, pady=10,
+            ).pack(fill="x")
+
+        self._paint_rows()
+        self._update_selected_label()
+        if self._row_idx >= 0:
+            self.list_sf.ensure_visible(self._rows[self._row_idx][1])
+
+    def _paint_rows(self):
+        for i, (_p, row, subs, chev) in enumerate(self._rows):
+            sel = (i == self._row_idx)
+            bg = C["accent_bg"] if sel else C["bg"]
+            bd = C["accent_bd"] if sel else C["bg"]
+            row.configure(bg=bg, highlightbackground=bd)
+            for w in subs:
+                if getattr(w, "_is_badge", False):
+                    continue
+                w.configure(bg=bg)
+            chev.configure(fg=C["accent_hi"] if sel else C["bg"])
+
+    def _hover_row(self, idx, on):
+        if idx < 0 or idx >= len(self._rows) or idx == self._row_idx:
+            return
+        _p, row, subs, chev = self._rows[idx]
+        bg = C["surface"] if on else C["bg"]
+        bd = C["border"] if on else C["bg"]
+        row.configure(bg=bg, highlightbackground=bd)
+        for w in subs:
+            if getattr(w, "_is_badge", False):
+                continue
+            w.configure(bg=bg)
+        chev.configure(fg=C["muted"] if on else C["bg"])
+
+    def _select_row(self, idx):
+        self._row_idx = idx
+        self.selected_dir = self._rows[idx][0] if (0 <= idx < len(self._rows)) else None
+        self._paint_rows()
+        self._update_selected_label()
+        if 0 <= idx < len(self._rows):
+            self.list_sf.ensure_visible(self._rows[idx][1])
+
+    def _move_sel(self, delta):
+        if not self._rows:
+            return "break"
+        if self._row_idx < 0:
+            nxt = 0 if delta > 0 else len(self._rows) - 1
+        else:
+            nxt = max(0, min(len(self._rows) - 1, self._row_idx + delta))
+        self._select_row(nxt)
+        return "break"
+
+    def _update_selected_label(self):
+        target = self.selected_dir or self.current_dir
+        p_txt = str(target)
+        max_px = max(160, self._card_rect[4] - 380)
+        while len(p_txt) > 12 and self.app.f_mono_obj.measure(p_txt) > max_px:
+            p_txt = "…" + p_txt[4:]
+        self.sel_lbl.configure(text=p_txt)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 #  Main Application
 # ─────────────────────────────────────────────────────────────────────────────
 class App:
@@ -1409,13 +2314,11 @@ class App:
         self.root.withdraw()
         self.root.overrideredirect(True)
 
-        # Compute work area & fonts immediately so splash renders within ~25ms
         self._work_area = get_work_area(self.root)
         self._setup_fonts()
         self.splash = SplashScreen(self.root, self.f_ui, self._work_area)
         self.splash.pump("Initializing workspace…")
 
-        # Window geometry & startup reveal state
         self._hwnd = None
         self._is_max = False
         self._minimizing = False
@@ -1434,7 +2337,6 @@ class App:
         self._resize_state = None
         self._resize_grips = []
 
-        # Full-window blurred drag overlay state
         self._drag_active = False
         self._overlay_photo = None
         self._overlay_dot_id = None
@@ -1442,8 +2344,8 @@ class App:
         self._overlay_hide_job = None
         self._overlay_anim_job = None
 
-        # App state
         self.project_path = None
+        self._last_browse_dir = None
         self.detected = "Generic"
         self.scan_files = []
         self.candidates = []
@@ -1464,21 +2366,26 @@ class App:
         self._toast_after = None
         self._drop_hover = False
 
-        # UI refs
         self.cat_views = {}
         self.ext_chips = {}
 
-        # Build workspace while pumping the splash bar smoothly
         self.splash.pump("Building interface…")
         self._build_ui()
+        self.explorer = FolderExplorerOverlay(self)
         self._build_ext_groups()
         self.splash.pump("Applying layout…")
         self._refresh_ext_view()
         self.update_counts()
 
-        # Bindings
+        self.outer.bind("<Configure>", lambda e: self.debounce("exp_re", 40, self.explorer.reposition) if self.explorer.active else None)
         self.root.bind("<Map>", self._on_map)
         self.root.bind("<Escape>", self._on_escape)
+        self.root.bind("<Return>", self._on_return)
+        self.root.bind("<BackSpace>", self._on_backspace)
+        for seq in ("<Control-l>", "<Control-L>"):
+            self.root.bind(seq, lambda e: self.explorer.handle_key_shortcut("edit_path"))
+        for seq in ("<Control-f>", "<Control-F>"):
+            self.root.bind(seq, lambda e: self.explorer.handle_key_shortcut("filter"))
         for seq in ("<Control-Shift-C>", "<Control-Shift-c>"):
             self.root.bind(seq, lambda e: self.copy_all())
         if sys.platform == "darwin":
@@ -1490,6 +2397,16 @@ class App:
     def _on_escape(self, _e=None):
         if self._drag_active:
             self._hide_drag_overlay()
+        elif self.explorer.active:
+            self.explorer.handle_escape()
+
+    def _on_return(self, e):
+        if self.explorer.active and e.widget not in (self.explorer.path_entry,):
+            self.explorer.handle_key_shortcut("confirm")
+
+    def _on_backspace(self, e):
+        if self.explorer.active and e.widget not in (self.explorer.path_entry, self.explorer.filter_entry):
+            self.explorer.handle_key_shortcut("up")
 
     # ── Splash & Atomic Reveal Startup ───────────────────────────────────────
     def _set_alpha(self, alpha: float):
@@ -1518,7 +2435,6 @@ class App:
                 pass
             self._reveal_timer = None
 
-        # Ensure splash never flashes for less than ~0.42s
         min_show = 0.42
         rem = min_show - self.splash.elapsed()
         if rem > 0.02 and self.splash.alive():
@@ -1530,8 +2446,6 @@ class App:
         self._revealed = True
         self._settle_layout()
 
-        # Reveal fully loaded main window cleanly underneath the topmost splash,
-        # then smoothly fade the splash card away.
         self._set_alpha(1.0)
         self.root.lift()
         if self.splash.alive():
@@ -1555,6 +2469,7 @@ class App:
         if startup_path:
             self.splash.pump("Detecting project…")
             self.project_path = Path(startup_path).resolve()
+            self._last_browse_dir = self.project_path.parent
             self.detected = detect_project_type(self.project_path)
             self._update_titlebar_project()
             self.drop.configure(height=DROP_H_LOADED)
@@ -1566,7 +2481,6 @@ class App:
         self._apply_win32_style()
         self._set_maximized(True)
 
-        # Keep main window invisible behind splash while real dimensions settle
         self._set_alpha(0.0)
         self.root.deiconify()
         self._settle_layout()
@@ -1607,6 +2521,14 @@ class App:
         self.f_b_obj = tkfont.Font(family=ui, size=8, weight="bold")
         self.f_s_obj = tkfont.Font(family=ui, size=8)
 
+    def _is_inside(self, widget, container):
+        w = widget
+        while w is not None:
+            if w is container:
+                return True
+            w = getattr(w, "master", None)
+        return False
+
     def _on_wheel(self, e):
         if self._drag_active:
             return
@@ -1620,6 +2542,8 @@ class App:
         try:
             w = self.root.winfo_containing(e.x_root, e.y_root)
         except (KeyError, tk.TclError):
+            return
+        if self.explorer.active and not self._is_inside(w, self.explorer.card):
             return
         if isinstance(w, ModernScrollbar):
             return
@@ -1899,10 +2823,7 @@ class App:
         seg = w / steps
         for i in range(steps):
             t = i / max(1, steps - 1)
-            if t < 0.45:
-                col = blend(C["accent"], C["cyan"], t / 0.45)
-            else:
-                col = blend(C["cyan"], C["border"], (t - 0.45) / 0.55)
+            col = blend(C["accent"], C["cyan"], t / 0.45) if t < 0.45 else blend(C["cyan"], C["border"], (t - 0.45) / 0.55)
             c.create_rectangle(i * seg, 0, (i + 1) * seg + 1, 2, fill=col, outline=col)
 
     def _build_titlebar(self, parent):
@@ -3014,40 +3935,41 @@ class App:
         except tk.TclError:
             pass
 
-    # ── Full-Window Blurred Drag & Drop Overlay ──────────────────────────────
-    def _register_dnd(self):
-        if not HAS_DND:
-            return
-        targets = (
-            self.root, self.outer, self.drop,
-            self.t_top, self.t_out, self.t_bot,
-            self.drag_overlay,
-        )
-        for w in targets:
+    # ── Shared Blur Backdrop Engine ──────────────────────────────────────────
+    def _build_blurred_backdrop_only(self, ow, oh, cx1, cy1, cx2, cy2):
+        """Return a dark Gaussian-blurred screenshot of the app with subtle center glow."""
+        if not HAS_PIL:
+            return None
+        try:
+            ox = self.outer.winfo_rootx()
+            oy = self.outer.winfo_rooty()
             try:
-                w.drop_target_register(DND_FILES)
-                w.dnd_bind("<<DropEnter>>", self._on_drop_enter)
-                w.dnd_bind("<<DropPosition>>", self._on_drop_pos)
-                w.dnd_bind("<<DropLeave>>", self._on_drop_leave)
-                w.dnd_bind("<<Drop>>", self._on_drop)
-            except Exception:
-                pass
+                grab = ImageGrab.grab(bbox=(ox, oy, ox + ow, oy + oh), all_screens=True)
+            except TypeError:
+                grab = ImageGrab.grab(bbox=(ox, oy, ox + ow, oy + oh))
+            grab = grab.convert("RGB")
 
-    def _cancel_overlay_hide(self):
-        if self._overlay_hide_job:
-            try:
-                self.root.after_cancel(self._overlay_hide_job)
-            except tk.TclError:
-                pass
-            self._overlay_hide_job = None
+            sw, sh = max(1, ow // 2), max(1, oh // 2)
+            small = grab.resize((sw, sh), Image.BILINEAR)
+            blurred_small = small.filter(ImageFilter.GaussianBlur(radius=9))
 
-    def _cancel_overlay_anim(self):
-        if self._overlay_anim_job:
-            try:
-                self.root.after_cancel(self._overlay_anim_job)
-            except tk.TclError:
-                pass
-            self._overlay_anim_job = None
+            dark_veil = Image.new("RGB", (sw, sh), (6, 9, 17))
+            bg_small = Image.blend(blurred_small, dark_veil, 0.66)
+            bg_img = bg_small.resize((ow, oh), Image.BILINEAR).convert("RGBA")
+
+            glow_s = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+            gd = ImageDraw.Draw(glow_s)
+            mx, my = sw // 2, sh // 2
+            gw = max(60, (cx2 - cx1) // 4)
+            gh = max(40, (cy2 - cy1) // 4)
+            gd.ellipse((mx - gw - 55, my - gh - 28, mx + 26, my + gh + 22), fill=(130, 116, 248, 56))
+            gd.ellipse((mx - 26, my - gh - 18, mx + gw + 55, my + gh + 32), fill=(56, 189, 248, 46))
+            glow_s = glow_s.filter(ImageFilter.GaussianBlur(radius=28))
+            glow = glow_s.resize((ow, oh), Image.BILINEAR)
+            bg_img = Image.alpha_composite(bg_img, glow)
+            return ImageTk.PhotoImage(bg_img.convert("RGB"))
+        except Exception:
+            return None
 
     def _build_blurred_overlay_image(self, ow, oh, cx1, cy1, cx2, cy2, card_r):
         if not HAS_PIL:
@@ -3109,9 +4031,46 @@ class App:
         except Exception:
             return None
 
+    # ── Full-Window Blurred Drag & Drop Overlay ──────────────────────────────
+    def _register_dnd(self):
+        if not HAS_DND:
+            return
+        targets = (
+            self.root, self.outer, self.drop,
+            self.t_top, self.t_out, self.t_bot,
+            self.drag_overlay,
+        )
+        for w in targets:
+            try:
+                w.drop_target_register(DND_FILES)
+                w.dnd_bind("<<DropEnter>>", self._on_drop_enter)
+                w.dnd_bind("<<DropPosition>>", self._on_drop_pos)
+                w.dnd_bind("<<DropLeave>>", self._on_drop_leave)
+                w.dnd_bind("<<Drop>>", self._on_drop)
+            except Exception:
+                pass
+
+    def _cancel_overlay_hide(self):
+        if self._overlay_hide_job:
+            try:
+                self.root.after_cancel(self._overlay_hide_job)
+            except tk.TclError:
+                pass
+            self._overlay_hide_job = None
+
+    def _cancel_overlay_anim(self):
+        if self._overlay_anim_job:
+            try:
+                self.root.after_cancel(self._overlay_anim_job)
+            except tk.TclError:
+                pass
+            self._overlay_anim_job = None
+
     def _show_drag_overlay(self):
         if self._drag_active or not self._revealed:
             return
+        if self.explorer.active:
+            self.explorer.close()
         self._drag_active = True
         self._drop_hover = False
         self.scroll_hud.place_forget()
@@ -3318,7 +4277,7 @@ class App:
             bw = self.f_b_obj.measure(badge_txt) + 20
             self._round_rect(c, rx - bw, h // 2 - 21, rx, h // 2 + 2, 9, fill=C["success_bg"], outline=C["success_bd"], width=1)
             c.create_text(rx - bw // 2, h // 2 - 9, text=badge_txt, font=self.f_b, fill=C["success"])
-            hint = "Click to replace or drop folder anywhere" if HAS_DND else "Click to replace folder"
+            hint = "Click to browse or drop folder anywhere" if HAS_DND else "Click to browse folder"
             c.create_text(rx, h // 2 + 15, text=hint, anchor="e", font=self.f_s, fill=C["cyan"] if hover else C["dim"])
 
             max_path_px = max(140, rx - max(bw, 200) - 92)
@@ -3339,17 +4298,32 @@ class App:
                                    edge=C["cyan"] if hover else C["accent_hi"])
             c.create_text(w // 2, h // 2 + 20, text="Drop your project folder anywhere",
                           font=self.f_big, fill=C["cyan"] if hover else C["text"])
-            sub = "or click here to browse" if HAS_DND else "click to browse  ·  pip install tkinterdnd2 pillow for drag & drop + blur"
+            sub = "or click here to browse" if HAS_DND else "click here to browse  ·  pip install tkinterdnd2 pillow for drag & drop + blur"
             c.create_text(w // 2, h // 2 + 43, text=sub, font=self.f_s, fill=C["muted"])
 
     # ── Project Lifecycle ────────────────────────────────────────────────────
     def browse(self):
-        d = filedialog.askdirectory(title="Choose a project folder", parent=self.root)
-        if d:
-            self.load_project(d)
+        if self._drag_active or not self._revealed:
+            return
+        pre = None
+        if self.project_path and self.project_path.is_dir():
+            start_dir = self.project_path.parent
+            pre = self.project_path
+        elif self._last_browse_dir and self._last_browse_dir.is_dir():
+            start_dir = self._last_browse_dir
+        else:
+            places = list_quick_places()
+            start_dir = next((p for lbl, p in places if lbl in ("Projects", "Code", "Developer")), Path.home())
+
+        def on_chosen(chosen: Path):
+            self._last_browse_dir = chosen.parent if chosen.parent != chosen else chosen
+            self.load_project(chosen)
+
+        self.explorer.open(start_dir, preselect=pre, on_select=on_chosen)
 
     def load_project(self, path):
         self.project_path = Path(path).resolve()
+        self._last_browse_dir = self.project_path.parent
         self.cache = {}
         self.muted_files.clear()
         self.detected = detect_project_type(self.project_path)
